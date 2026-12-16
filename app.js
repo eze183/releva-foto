@@ -18,7 +18,10 @@ const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&
 // HTML (y en atributos) — sin esto, una comilla o un & rompe la grilla entera.
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ESCAPES[char]);
 
-function showError(message) { alert(message); }
+function showError(message) {
+  $("#alertMessage").textContent = message;
+  if (!$("#alertDialog").open) $("#alertDialog").showModal();
+}
 // Diálogos propios en vez de confirm()/prompt() del navegador: en la app instalada
 // los nativos se ven fuera de lugar, el de texto es chico y no respeta el estilo del
 // resto. Ambos devuelven una promesa; cerrar con atrás o Cancelar cuenta como "no".
@@ -56,13 +59,59 @@ function askText(title, { value = "", placeholder = "", okLabel = "Aceptar", hin
   });
 }
 let toastTimer = null;
-function toast(message, sticky) {
+// action: { label, run } agrega un botón al aviso (ej. "Deshacer") y lo deja más tiempo.
+function toast(message, sticky, action) {
   const node = $("#toast");
   node.textContent = message;
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "toast-action";
+    button.textContent = action.label;
+    button.onclick = () => { node.hidden = true; clearTimeout(toastTimer); action.run(); };
+    node.append(button);
+  }
   node.hidden = false;
   clearTimeout(toastTimer);
-  if (!sticky) toastTimer = setTimeout(() => { node.hidden = true; }, 2200);
+  if (!sticky) toastTimer = setTimeout(() => { node.hidden = true; }, action ? UNDO_MS : 2200);
 }
+// Borrar fotos con "Deshacer" en vez de pedir confirmación: se sacan de la vista en el
+// momento y se borran de verdad recién cuando vence el aviso. Si la app pasa a segundo
+// plano antes, se borran ahí mismo (si no, reaparecerían al volver a abrirla).
+const UNDO_MS = 6000;
+const pendingPhotoDeletes = new Set();
+function deletePhotosWithUndo(ids) {
+  const removed = state.photos.filter((photo) => ids.includes(photo.id));
+  if (!removed.length) return;
+  state.photos = state.photos.filter((photo) => !ids.includes(photo.id));
+  const pending = { removed, timer: null };
+  const commit = async () => {
+    if (!pendingPhotoDeletes.delete(pending)) return;
+    clearTimeout(pending.timer);
+    for (const photo of removed) {
+      try { await idbDeletePhoto(photo.id); releaseUrl(photo.id); }
+      catch (error) { console.error(error); showError("No se pudo eliminar alguna foto."); }
+    }
+    renderStorageInfo();
+  };
+  pending.commit = commit;
+  pending.timer = setTimeout(commit, UNDO_MS + 500);
+  pendingPhotoDeletes.add(pending);
+  const n = removed.length;
+  toast(`${n} ${n === 1 ? "foto eliminada" : "fotos eliminadas"}`, false, {
+    label: "Deshacer",
+    run: () => {
+      if (!pendingPhotoDeletes.delete(pending)) return;
+      clearTimeout(pending.timer);
+      state.photos.push(...removed);
+      if ($("#detailView").classList.contains("active")) return;
+      refreshCurrentList();
+      toast(n === 1 ? "Foto recuperada" : "Fotos recuperadas");
+    },
+  });
+}
+function flushPendingDeletes() { [...pendingPhotoDeletes].forEach((pending) => pending.commit()); }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushPendingDeletes(); });
 
 // --- IndexedDB: fotos como Blob (no base64) y lista de carpetas en "meta". ---
 const DB_NAME = "releva-foto";
@@ -959,26 +1008,28 @@ canvas.addEventListener("pointerdown", (event) => {
     interaction.longPressTimer = setTimeout(() => {
       if (!interaction || interaction.moved) return;
       interaction.longPressTimer = null;
-      if (confirm(`¿Eliminar este ${labelFor(hit.type)}?`)) {
+      interaction = null;
+      askConfirm("Eliminar marca", `¿Eliminar este ${labelFor(hit.type)}?`, "Eliminar", true).then((ok) => {
+        if (!ok) return;
         state.annotations = state.annotations.filter((a) => a.id !== hit.id);
         if (state.selectedAnnotationId === hit.id) state.selectedAnnotationId = null;
         fullRedraw();
-      }
-      interaction = null;
+      });
     }, 550);
     fullRedraw();
     return;
   }
   if (state.selectedAnnotationId) { state.selectedAnnotationId = null; fullRedraw(); }
   if (state.tool === "text") {
-    const label = prompt("Texto a agregar:");
-    if (label) {
-      const a = { id: newId(), type: "text", x: p.x, y: p.y, text: label, color: state.color, fontSize: Math.max(20, canvas.width / 23) };
+    const color = state.color;
+    deactivateTool();
+    askText("Texto sobre la foto", { placeholder: "Ej. Fisura", okLabel: "Agregar" }).then((label) => {
+      if (!label) return;
+      const a = { id: newId(), type: "text", x: p.x, y: p.y, text: label, color, fontSize: Math.max(20, canvas.width / 23) };
       state.annotations.push(a);
       state.selectedAnnotationId = a.id;
       fullRedraw();
-    }
-    deactivateTool();
+    });
     return;
   }
   if (state.tool === "arrow" || state.tool === "box") {
@@ -1195,7 +1246,7 @@ $("#folderSelectDelete").onclick = async () => {
   const ids = [...state.folderSelection];
   if (!ids.length) return;
   const label = ids.length > 1 ? `las ${ids.length} carpetas seleccionadas` : `la carpeta "${folderById(ids[0])?.name}"`;
-  if (!confirm(`¿Eliminar ${label}?${deletionWarning(ids)}`)) return;
+  if (!(await askConfirm("Eliminar carpetas", `¿Eliminar ${label}?${deletionWarning(ids)}`, "Eliminar", true))) return;
   for (const id of ids) await removeFolder(id);
   exitFolderSelectMode();
 };
@@ -1256,16 +1307,8 @@ $("#photoSelectAll").onclick = () => {
 $("#photoSelectDelete").onclick = async () => {
   const ids = [...state.photoSelection];
   if (!ids.length) return;
-  const label = ids.length > 1 ? `las ${ids.length} fotos seleccionadas` : "esta foto";
-  if (!confirm(`¿Eliminar ${label}?`)) return;
-  try {
-    for (const id of ids) { await idbDeletePhoto(id); releaseUrl(id); }
-    state.photos = state.photos.filter((photo) => !ids.includes(photo.id));
-    exitPhotoSelectMode();
-  } catch (error) {
-    console.error(error);
-    showError("No se pudieron eliminar las fotos.");
-  }
+  deletePhotosWithUndo(ids);
+  exitPhotoSelectMode();
 };
 function openPhotoTargetDialog(mode) {
   state.photoMoveMode = mode;
@@ -1367,7 +1410,7 @@ function runFolderAction(action) {
   if (action === "sub") { openFolderCreateDialog(id); return; }
   if (action === "rename") { renameFolder(id); return; }
   if (action === "move") { state.folderSelection = new Set([id]); state.folderSelectMode = false; openMoveFolderDialog([id]); return; }
-  if (action === "delete" && confirm(`¿Eliminar la carpeta "${folder.name}"?${deletionWarning([id])}`)) removeFolder(id);
+  if (action === "delete") askConfirm("Eliminar carpeta", `¿Eliminar la carpeta "${folder.name}"?${deletionWarning([id])}`, "Eliminar", true).then((ok) => { if (ok) removeFolder(id); });
 }
 async function removeFolder(id) {
   const folder = folderById(id);
@@ -1415,7 +1458,7 @@ $("#confirmFolderNote").onclick = async () => {
 async function renameFolder(id) {
   const folder = folderById(id);
   if (!folder) return;
-  const input = prompt("Nuevo nombre para la carpeta:", folder.name);
+  const input = await askText("Renombrar carpeta", { value: folder.name, okLabel: "Guardar" });
   if (!input || !input.trim() || input.trim() === folder.name) return;
   const name = input.trim();
   if (childFolders(folder.parentId).some((item) => item.id !== id && item.name.toLowerCase() === name.toLowerCase())) {
@@ -1490,19 +1533,16 @@ $("#editForm").onsubmit = async (event) => {
     showError("No se pudieron guardar los cambios.");
   }
 };
-$("#deleteButton").onclick = async () => {
-  if (!state.activePhoto || !confirm("¿Eliminar este registro?")) return;
-  try {
-    const id = state.activePhoto.id;
-    await idbDeletePhoto(id);
-    releaseUrl(id);
-    state.photos = state.photos.filter((item) => item.id !== id);
-    state.activePhoto = null;
-    requestBack();
-  } catch (error) {
-    console.error(error);
-    showError("No se pudo eliminar la foto.");
-  }
+// Con "Deshacer" no hace falta preguntar antes. Si hay otra foto en la carpeta, el
+// visor pasa a la siguiente (como la galería de Android); si era la última, vuelve.
+$("#deleteButton").onclick = () => {
+  const photo = state.activePhoto;
+  if (!photo) return;
+  const moved = stepDetail(1) || stepDetail(-1);
+  deletePhotosWithUndo([photo.id]);
+  if (moved) { openDetail(state.activePhoto.id, { reopen: true }); return; }
+  state.activePhoto = null;
+  requestBack();
 };
 
 $("#cameraShutter").onclick = capturePhoto;

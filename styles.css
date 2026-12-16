@@ -120,6 +120,8 @@ dialog textarea:focus-visible{outline:2px solid var(--accent);outline-offset:0}
 .action-sheet button.active{border-color:var(--accent);color:var(--accent-700)}
 .toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:var(--ink-900);color:#fff;font-size:.8rem;font-weight:700;padding:11px 18px;z-index:90;max-width:min(90vw,420px);text-align:center}
 .toast[hidden]{display:none}
+.toast{display:flex;align-items:center;gap:14px;justify-content:center}
+.toast-action{border:0;background:transparent;color:#ff8a70;font:inherit;font-weight:800;text-transform:uppercase;letter-spacing:.04em;padding:8px 4px;min-height:40px;cursor:pointer}
 /* Visor de foto a pantalla completa, como la galería nativa: la sección se sale del
    flujo del app-shell con position:fixed (funciona sin importar el anidamiento en el
    DOM, porque nada en el árbol de padres tiene transform) y la foto ocupa todo el
