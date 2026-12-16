@@ -844,3 +844,18 @@ siguen pidiendo confirmación porque arrastran subcarpetas y muchas fotos.
 
 **Por qué**: en el relevamiento se borran tomas repetidas seguido; preguntar cada vez
 suma un toque, y el error real (borrar la equivocada) se resuelve mejor deshaciendo.
+
+## 28. Dictado: reconocimiento de voz de Chrome, una frase por toque
+
+**Decisión**: el dictado usa la Web Speech API (`SpeechRecognition`, `es-AR`) con
+`continuous = false`: cada toque del micrófono reconoce una frase y la agrega a la nota.
+En la cámara la nota va a la **última foto de la ráfaga, fijada al empezar a hablar**.
+Si Chrome tiene el paquete de español para el dispositivo (`SpeechRecognition.available`
+con `processLocally`), se usa ese y anda sin señal; si se puede descargar, se pide en
+segundo plano después del primer dictado exitoso.
+
+**Por qué**: es lo único que pasa la voz a texto sin servidor propio. Por defecto Chrome
+manda el audio a Google y sin señal falla, por eso el mensaje de error lo dice y sugiere
+escribir. Se descartó grabar notas de voz (andan siempre, pero quedan como audio y no
+entran al buscador ni a la exportación). El modo continuo duplica resultados en Chrome
+Android.

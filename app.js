@@ -570,6 +570,7 @@ async function toggleTorch() {
   }, { passive: false });
 })();
 function closeCamera() {
+  stopDictation(false);
   if (state.cameraStream) { state.cameraStream.getTracks().forEach((track) => track.stop()); state.cameraStream = null; }
   $("#cameraStream").srcObject = null;
   $("#cameraStream").style.transform = "scale(1)";
@@ -596,7 +597,7 @@ function renderBurst() {
   const strip = $("#cameraStrip");
   $("#cameraCounter").textContent = String(state.burst.length + state.pendingShots);
   strip.hidden = state.burst.length === 0;
-  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${thumbFor(photo)}" alt=""></button>`).join("");
+  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${thumbFor(photo)}" alt="">${photo.note ? `<span class="burst-note">${NOTE_ICON}</span>` : ""}</button>`).join("");
 }
 // Una toma movida o repetida se descarta ahí mismo, sin salir de la cámara a buscarla.
 async function discardBurstPhoto(id) {
@@ -1808,6 +1809,138 @@ $("#backupButton").onclick = () => { renderBackupStatus(); $("#backupDialogStatu
 $("#backupCreate").onclick = createBackup;
 $("#backupRestore").onclick = () => { $("#backupDialog").close(); $("#backupInput").click(); };
 $("#backupInput").onchange = (event) => { const file = event.target.files[0]; event.target.value = ""; if (file) restoreBackup(file); };
+
+// --- Dictado por voz ---
+// Para no anotar en papel lo que se va viendo: en la cámara, el micrófono dicta la
+// nota de la última foto sacada; en las ventanas de nota, agrega al texto. Usa el
+// reconocimiento de voz de Chrome. Por defecto Chrome manda el audio a sus servidores
+// (sin señal no funciona); si el teléfono tiene el paquete de español descargado se
+// usa el reconocimiento en el dispositivo, que anda sin conexión.
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+const DICTATION_LANGS = ["es-AR", "es-US", "es-ES"];
+const dictation = { rec: null, localLang: null, installable: null, installAsked: false };
+// Se averigua al iniciar (no al tocar el micrófono) para no perder el gesto del
+// usuario con un await antes de start().
+async function detectLocalDictation() {
+  if (!Recognition || typeof Recognition.available !== "function") return;
+  for (const lang of DICTATION_LANGS) {
+    try {
+      const status = await Recognition.available({ langs: [lang], processLocally: true });
+      if (status === "available") { dictation.localLang = lang; return; }
+      if ((status === "downloadable" || status === "downloading") && !dictation.installable) dictation.installable = lang;
+    } catch (error) { console.warn("No se pudo consultar el dictado sin conexión:", error); return; }
+  }
+}
+// La primera vez que se dicta con señal, se pide en segundo plano el paquete para
+// dictar sin conexión. Lo maneja Chrome; si no puede, se sigue dictando con internet.
+function maybeInstallLocalDictation() {
+  if (dictation.localLang || !dictation.installable || dictation.installAsked || typeof Recognition.install !== "function") return;
+  dictation.installAsked = true;
+  Recognition.install({ langs: [dictation.installable], processLocally: true })
+    .then((ok) => { if (ok) dictation.localLang = dictation.installable; })
+    .catch((error) => console.warn("No se pudo instalar el dictado sin conexión:", error));
+}
+function tidyDictation(text) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean ? clean[0].toLocaleUpperCase("es") + clean.slice(1) : "";
+}
+const DICTATION_ERRORS = {
+  network: "Sin conexión no se puede dictar en este teléfono. Escribí la nota o probá de nuevo con señal.",
+  "not-allowed": "Chrome no tiene permiso para usar el micrófono. Habilitalo en los permisos del sitio (candado de la barra de direcciones).",
+  "service-not-allowed": "El dictado no está habilitado en este navegador.",
+  "audio-capture": "No se pudo usar el micrófono. Revisá que ninguna otra app lo esté usando.",
+  "language-not-supported": "El dictado en español no está disponible en este teléfono.",
+};
+// Una frase por toque (continuous=false): en Chrome Android el modo continuo duplica
+// resultados. Para seguir, se vuelve a tocar y se agrega a lo anterior.
+function startDictation({ onInterim, onFinal, onDone }) {
+  stopDictation(true);
+  const rec = new Recognition();
+  rec.lang = dictation.localLang || DICTATION_LANGS[0];
+  if (dictation.localLang) rec.processLocally = true;
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.maxAlternatives = 1;
+  let finalText = "", errorCode = null;
+  rec.onresult = (event) => {
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const result = event.results[i];
+      if (result.isFinal) finalText += result[0].transcript; else interim += result[0].transcript;
+    }
+    if (onInterim) onInterim(tidyDictation(finalText + " " + interim));
+  };
+  rec.onerror = (event) => { errorCode = event.error; };
+  rec.onend = () => {
+    if (dictation.rec === rec) dictation.rec = null;
+    const text = tidyDictation(finalText);
+    if (text) { onFinal(text); if (!dictation.localLang) maybeInstallLocalDictation(); }
+    else if (errorCode === "no-speech" || (!errorCode && !rec._aborted)) toast("No se escuchó nada. Tocá el micrófono y hablá.");
+    else if (errorCode && errorCode !== "aborted") showError(DICTATION_ERRORS[errorCode] || "No se pudo usar el dictado.");
+    if (onDone) onDone();
+  };
+  dictation.rec = rec;
+  try { rec.start(); }
+  catch (error) { console.error(error); dictation.rec = null; showError("No se pudo iniciar el dictado."); if (onDone) onDone(); }
+}
+// abort=true descarta lo que se estaba dictando (se cerró la ventana); sin abort,
+// stop() deja que llegue el resultado final y se guarde.
+function stopDictation(abort) {
+  const rec = dictation.rec;
+  if (!rec) return;
+  if (abort) { rec._aborted = true; rec.abort(); } else rec.stop();
+}
+
+// En la cámara: la nota va a la última foto de esta ráfaga, fijada al empezar a
+// hablar (si se saca otra foto mientras se dicta, la nota no salta a esa).
+async function toggleCameraDictation() {
+  if (dictation.rec) { stopDictation(false); return; }
+  if (state.pendingShots) await saveChain;
+  const target = state.burst[state.burst.length - 1];
+  if (!target) { toast("Sacá una foto primero: la nota se agrega a la última foto."); return; }
+  const button = $("#cameraMic"), bubble = $("#cameraDictation");
+  button.classList.add("listening");
+  bubble.hidden = false;
+  bubble.textContent = `Nota para ${target.name}: escuchando...`;
+  startDictation({
+    onInterim: (text) => { bubble.textContent = text ? `${target.name}: ${text}` : `Nota para ${target.name}: escuchando...`; },
+    onFinal: async (text) => {
+      target.note = target.note ? `${target.note}. ${text}` : text;
+      try { await idbPutPhoto(target); renderBurst(); toast(`Nota guardada en ${target.name}`); }
+      catch (error) { console.error(error); showError("No se pudo guardar la nota."); }
+    },
+    onDone: () => { button.classList.remove("listening"); bubble.hidden = true; },
+  });
+}
+// En las ventanas de nota: agrega lo dictado al final del texto.
+function dictateInto(textarea, button, live) {
+  if (dictation.rec) { stopDictation(false); return; }
+  button.classList.add("listening");
+  live.hidden = false;
+  live.textContent = "Escuchando...";
+  startDictation({
+    onInterim: (text) => { live.textContent = text || "Escuchando..."; },
+    onFinal: (text) => {
+      const current = textarea.value.trim();
+      textarea.value = current ? `${current}${/[.!?]$/.test(current) ? "" : "."} ${text}` : text;
+      textarea.dispatchEvent(new Event("input"));
+    },
+    onDone: () => { button.classList.remove("listening"); live.hidden = true; },
+  });
+}
+if (Recognition) {
+  detectLocalDictation();
+  $("#cameraMic").hidden = false;
+  $("#cameraMic").onclick = toggleCameraDictation;
+  document.querySelectorAll("[data-dictate]").forEach((button) => {
+    button.hidden = false;
+    const textarea = $("#" + button.dataset.dictate);
+    const live = $("#" + button.dataset.dictate + "Live");
+    button.onclick = () => dictateInto(textarea, button, live);
+    // Cerrar la ventana corta el dictado sin agregar nada.
+    textarea.closest("dialog").addEventListener("close", () => stopDictation(true));
+  });
+}
 
 // --- Atrás del sistema (Android): sin usar la History API, cualquier pantalla
 // superpuesta (foto, cámara, editor de marcado, un diálogo, una subcarpeta) no deja
