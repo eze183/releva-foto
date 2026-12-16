@@ -24,7 +24,12 @@ h1,h2{font-family:"Archivo",system-ui,sans-serif;font-weight:800;letter-spacing:
 .summary-card p{margin:0 0 2px;font-size:.73rem;color:var(--muted)}
 .summary-card strong{font-family:"Archivo",sans-serif;font-size:1.1rem;font-weight:800}
 .storage-info{display:block;margin-top:3px;font-size:.7rem;color:var(--muted)}
-.storage-info.warn{color:var(--accent-700)}
+.storage-info.warn{color:var(--accent-700);font-weight:700}
+.summary-card{gap:12px}
+.backup-button{width:auto;flex:none;min-height:44px;font-size:.78rem}
+.dialog-status{margin:10px 0 0;font-size:.78rem;font-weight:700}
+.dialog-stack{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.dialog-actions button.danger{background:var(--accent-700);border-color:var(--accent-700)}
 .empty-state{text-align:center;padding:70px 16px 20px}
 .empty-icon{display:grid;place-items:center;width:64px;height:64px;margin:auto;background:var(--accent-100);color:var(--accent-700)}
 .empty-state h2{font-size:1.3rem;margin:18px 0 8px}

@@ -9,6 +9,7 @@ const state = {
   folderSelection: new Set(), folderSelectMode: false,
   photoSelection: new Set(), photoSelectMode: false, photoMoveMode: null,
   pendingParentId: null, actionsFolderId: null, afterFolderPick: null,
+  lastBackup: null,
 };
 const $ = (selector) => document.querySelector(selector);
 const views = ["galleryView", "folderView", "editorView", "detailView"];
@@ -18,6 +19,42 @@ const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ESCAPES[char]);
 
 function showError(message) { alert(message); }
+// Diálogos propios en vez de confirm()/prompt() del navegador: en la app instalada
+// los nativos se ven fuera de lugar, el de texto es chico y no respeta el estilo del
+// resto. Ambos devuelven una promesa; cerrar con atrás o Cancelar cuenta como "no".
+function askConfirm(title, message, okLabel = "Aceptar", danger = false) {
+  return new Promise((resolve) => {
+    const dialog = $("#confirmDialog");
+    $("#confirmTitle").textContent = title;
+    $("#confirmMessage").textContent = message;
+    const ok = $("#confirmOk");
+    ok.textContent = okLabel;
+    ok.classList.toggle("danger", danger);
+    let result = false;
+    ok.onclick = () => { result = true; dialog.close(); };
+    dialog.addEventListener("close", () => resolve(result), { once: true });
+    dialog.showModal();
+  });
+}
+function askText(title, { value = "", placeholder = "", okLabel = "Aceptar", hint = "" } = {}) {
+  return new Promise((resolve) => {
+    const dialog = $("#textDialog");
+    const input = $("#textDialogInput");
+    $("#textDialogTitle").textContent = title;
+    $("#textDialogHint").textContent = hint;
+    $("#textDialogHint").hidden = !hint;
+    input.value = value;
+    input.placeholder = placeholder;
+    $("#textDialogOk").textContent = okLabel;
+    let result = null;
+    const accept = () => { result = input.value.trim() || null; dialog.close(); };
+    $("#textDialogOk").onclick = accept;
+    input.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); accept(); } };
+    dialog.addEventListener("close", () => resolve(result), { once: true });
+    dialog.showModal();
+    setTimeout(() => { input.focus(); input.select(); }, 50);
+  });
+}
 let toastTimer = null;
 function toast(message, sticky) {
   const node = $("#toast");
@@ -65,6 +102,8 @@ async function idbGetFolders() {
   const record = await idbTx("meta", "readonly", (store) => store.get("folders"));
   return record ? record.value : null;
 }
+async function idbGetMeta(key) { const record = await idbTx("meta", "readonly", (store) => store.get(key)); return record ? record.value : null; }
+function idbSetMeta(key, value) { return idbTx("meta", "readwrite", (store) => store.put({ key, value })); }
 function idbSetFolders(list) { return idbTx("meta", "readwrite", (store) => store.put({ key: "folders", value: list })); }
 function saveFolders() { return idbSetFolders(state.folders).catch((error) => { console.error(error); showError("No se pudieron guardar los cambios de carpetas."); }); }
 
@@ -165,6 +204,7 @@ async function loadAll() {
     if (nameToId) await migratePhotoFolders(nameToId);
     await rescueOrphanPhotos();
     await backfillSequences();
+    state.lastBackup = await idbGetMeta("lastBackup");
   } catch (error) {
     console.error(error);
     showError("No se pudo abrir el almacenamiento local. Los registros previos podrían no cargar.");
@@ -228,6 +268,7 @@ function photoCardHTML(photo, subtitle) {
 
 function renderHome() {
   renderStorageInfo();
+  renderBackupStatus();
   $("#photoCount").textContent = `${state.photos.length} ${state.photos.length === 1 ? "foto" : "fotos"}`;
   const query = state.search.trim().toLowerCase();
   $("#homeBrowse").hidden = !!query;
@@ -1406,14 +1447,15 @@ async function buildExportZip(photos) {
 async function shareOrDownload(blob, fileName) {
   const file = new File([blob], fileName, { type: "application/zip" });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: fileName }); return; }
-    catch (error) { if (error && error.name === "AbortError") return; }
+    try { await navigator.share({ files: [file], title: fileName }); return true; }
+    catch (error) { if (error && error.name === "AbortError") return false; }
   }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url; link.download = fileName;
   document.body.appendChild(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return true;
 }
 function renderExportFolderList() {
   $("#exportFolderList").innerHTML = orderedFolders()
@@ -1485,6 +1527,99 @@ $("#confirmExport").onclick = async () => {
   const scopeName = selectedIds.length === state.folders.length ? "todo" : selectedIds.length === 1 ? sanitizeFileName(folderById(selectedIds[0])?.name) : "seleccion";
   await runExport(photos, scopeName);
 };
+
+// --- Copia de seguridad restaurable ---
+// La exportación común sirve para entregar el trabajo, pero no se puede volver a
+// cargar: si se rompe o se cambia el teléfono, o se borran los datos de Chrome, se
+// pierden notas, marcas editables y estructura. La copia guarda todo tal cual está en
+// IndexedDB (respaldo.json + las fotos) y se restaura sumando, sin pisar nada.
+const BACKUP_VERSION = 1;
+const DAY_MS = 24 * 60 * 60 * 1000;
+function renderBackupStatus() {
+  const node = $("#backupStatus");
+  if (!node) return;
+  const days = state.lastBackup ? Math.floor((Date.now() - new Date(state.lastBackup)) / DAY_MS) : null;
+  node.textContent = days === null ? "Sin copia de seguridad" : days === 0 ? "Copia de seguridad: hoy" : `Copia de seguridad: hace ${days} ${days === 1 ? "día" : "días"}`;
+  node.classList.toggle("warn", state.photos.length > 0 && (days === null || days >= 7));
+}
+async function createBackup() {
+  if (!state.photos.length && !state.folders.length) { showError("Todavía no hay nada para respaldar."); return; }
+  $("#backupDialog").close();
+  toast(`Preparando copia de ${state.photos.length} ${state.photos.length === 1 ? "foto" : "fotos"}...`, true);
+  try {
+    await loadJSZip();
+    const zip = new JSZip();
+    const photos = state.photos.map((photo) => {
+      const file = `fotos/${photo.id}.${extensionFor(photo.blob)}`;
+      zip.file(file, photo.blob);
+      const entry = { id: photo.id, name: photo.name, folderId: photo.folderId, note: photo.note || "", createdAt: photo.createdAt, seq: photo.seq, file, type: photo.blob.type || "image/jpeg" };
+      if (photo.marks) entry.marks = photo.marks;
+      if (photo.originalBlob) {
+        entry.original = `originales/${photo.id}.${extensionFor(photo.originalBlob)}`;
+        entry.originalType = photo.originalBlob.type || "image/jpeg";
+        zip.file(entry.original, photo.originalBlob);
+      }
+      return entry;
+    });
+    zip.file("respaldo.json", JSON.stringify({ app: "releva-foto", version: BACKUP_VERSION, createdAt: new Date().toISOString(), folders: state.folders, photos }, null, 1));
+    const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+    const stamp = new Date().toISOString().slice(0, 10);
+    const done = await shareOrDownload(blob, `releva-foto_respaldo_${stamp}.zip`);
+    if (!done) { toast("Copia cancelada"); return; }
+    state.lastBackup = new Date().toISOString();
+    await idbSetMeta("lastBackup", state.lastBackup);
+    renderBackupStatus();
+    toast("Copia de seguridad lista. Guardala fuera del teléfono (Drive, PC).");
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo generar la copia de seguridad.");
+  }
+}
+async function restoreBackup(file) {
+  try {
+    await loadJSZip();
+    const zip = await JSZip.loadAsync(file);
+    const manifest = zip.file("respaldo.json");
+    if (!manifest) { showError("Ese archivo no es una copia de seguridad de Releva Foto. Las exportaciones comunes no se pueden restaurar."); return; }
+    const data = JSON.parse(await manifest.async("string"));
+    if (data.app !== "releva-foto" || !Array.isArray(data.folders) || !Array.isArray(data.photos)) { showError("La copia de seguridad está dañada o es de otra app."); return; }
+    const knownFolders = new Set(state.folders.map((folder) => folder.id));
+    const knownPhotos = new Set(state.photos.map((photo) => photo.id));
+    const newFolders = data.folders.filter((folder) => folder && folder.id && !knownFolders.has(folder.id));
+    const newPhotos = data.photos.filter((photo) => photo && photo.id && !knownPhotos.has(photo.id));
+    if (!newFolders.length && !newPhotos.length) { toast("Todo lo de esa copia ya está en el teléfono"); return; }
+    const message = `Se van a agregar ${newFolders.length} ${newFolders.length === 1 ? "carpeta" : "carpetas"} y ${newPhotos.length} ${newPhotos.length === 1 ? "foto" : "fotos"}. Lo que ya tenés en el teléfono no se modifica.`;
+    if (!(await askConfirm("Restaurar copia", message, "Restaurar"))) return;
+    newFolders.forEach((folder) => state.folders.push({ ...folder }));
+    const allIds = new Set(state.folders.map((folder) => folder.id));
+    state.folders.forEach((folder) => { if (folder.parentId && !allIds.has(folder.parentId)) folder.parentId = null; });
+    await saveFolders();
+    let saved = 0;
+    for (const entry of newPhotos) {
+      toast(`Restaurando ${saved + 1} de ${newPhotos.length}...`, true);
+      const source = zip.file(entry.file);
+      if (!source) continue;
+      const photo = { id: entry.id, name: entry.name, folderId: allIds.has(entry.folderId) ? entry.folderId : null, note: entry.note || "", createdAt: entry.createdAt, seq: entry.seq };
+      photo.blob = new Blob([await source.async("arraybuffer")], { type: entry.type || "image/jpeg" });
+      const original = entry.original && zip.file(entry.original);
+      if (original) photo.originalBlob = new Blob([await original.async("arraybuffer")], { type: entry.originalType || "image/jpeg" });
+      if (entry.marks) photo.marks = entry.marks;
+      await idbPutPhoto(photo);
+      state.photos.push(photo);
+      saved++;
+    }
+    await rescueOrphanPhotos();
+    goHome();
+    toast(`Copia restaurada: ${saved} ${saved === 1 ? "foto" : "fotos"}`);
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo restaurar la copia. Si el teléfono está con poco espacio, liberá lugar y probá de nuevo.");
+  }
+}
+$("#backupButton").onclick = () => { renderBackupStatus(); $("#backupDialogStatus").textContent = $("#backupStatus").textContent; $("#backupDialog").showModal(); };
+$("#backupCreate").onclick = createBackup;
+$("#backupRestore").onclick = () => { $("#backupDialog").close(); $("#backupInput").click(); };
+$("#backupInput").onchange = (event) => { const file = event.target.files[0]; event.target.value = ""; if (file) restoreBackup(file); };
 
 // --- Atrás del sistema (Android): sin usar la History API, cualquier pantalla
 // superpuesta (foto, cámara, editor de marcado, un diálogo, una subcarpeta) no deja

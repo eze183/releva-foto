@@ -28,7 +28,12 @@
             <p>Registro actual</p>
             <strong id="photoCount">0 fotos</strong>
             <small id="storageInfo" class="storage-info"></small>
+            <small id="backupStatus" class="storage-info"></small>
           </div>
+          <button type="button" id="backupButton" class="secondary-button backup-button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/></svg>
+            Respaldo
+          </button>
         </div>
 
         <label class="search-field">
@@ -213,6 +218,38 @@
         <button id="cameraDone" class="camera-done">Listo</button>
       </div>
     </div>
+
+    <input id="backupInput" type="file" accept=".zip,application/zip" hidden />
+
+    <dialog id="backupDialog">
+      <form method="dialog">
+        <h3>Copia de seguridad</h3>
+        <p class="dialog-hint">Guarda todo (carpetas, fotos, notas y marcas editables) en un .zip que después podés restaurar en este u otro teléfono. Guardalo fuera del teléfono: Drive o la PC.</p>
+        <p id="backupDialogStatus" class="dialog-status"></p>
+        <div class="dialog-stack">
+          <button type="button" id="backupCreate" class="primary-button">Guardar copia ahora</button>
+          <button type="button" id="backupRestore" class="secondary-button">Restaurar desde una copia</button>
+        </div>
+        <div class="dialog-actions"><button value="cancel">Cerrar</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="confirmDialog">
+      <form method="dialog">
+        <h3 id="confirmTitle"></h3>
+        <p id="confirmMessage" class="dialog-hint"></p>
+        <div class="dialog-actions"><button value="cancel">Cancelar</button><button id="confirmOk" type="button">Aceptar</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="textDialog">
+      <form method="dialog">
+        <h3 id="textDialogTitle"></h3>
+        <p id="textDialogHint" class="dialog-hint" hidden></p>
+        <input id="textDialogInput" autocomplete="off" />
+        <div class="dialog-actions"><button value="cancel">Cancelar</button><button id="textDialogOk" type="button">Aceptar</button></div>
+      </form>
+    </dialog>
 
     <dialog id="exportDialog">
       <form method="dialog">
