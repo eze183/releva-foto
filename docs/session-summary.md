@@ -624,3 +624,40 @@ sintéticos sin `pointerdown` previo dejan colgada la bandera `longPressTriggere
 hacen que el siguiente toque se trague — es artefacto de la prueba, no bug (un toque
 real dispara `pointerdown` primero, que la resetea). Las pruebas de selección múltiple
 necesitan simular el toque completo.
+
+## Sesión 15 — Revisión de código/UX y arreglos de navegación (16/12/2026)
+
+**Pedido**: revisión completa de la app (código + interfaz) con propuestas, y un bug
+reportado por el usuario: "no puedo volver a la pantalla de inicio cuando estoy dentro
+de una carpeta; debo salir de la app y volver a entrar".
+
+**Causa del bug**: dos problemas juntos. (1) Crear una carpeta desde el inicio, o volver
+de la cámara/visor abiertos desde el inicio o la búsqueda, mostraba la carpeta sin
+entrada de historial (`backDepth` 0): la flecha llamaba a `history.back()` sin nada que
+consumir y el atrás de Android cerraba la app. (2) La barra inferior era
+`position:absolute` dentro del `app-shell`: con muchas fotos quedaba al final del scroll
+y "Registros" no se veía.
+
+**Se hizo** (un commit por cambio, en la rama `mejoras-revision`):
+- Navegación: `requestBack()` cierra la capa directo si no hay historial propio;
+  `ensureFolderLayer()` garantiza una entrada al mostrar una carpeta; barra inferior fija.
+- Almacenamiento: `navigator.storage.persist()` al iniciar, espacio usado en el inicio,
+  `idbTx` rechaza en `onabort` (con la cuota llena la cámara quedaba colgada).
+- Copia de seguridad restaurable (respaldo.json + fotos + originales), restauración
+  aditiva por id, aviso de hace cuánto fue la última.
+- Cámara: cola de guardado en la ráfaga (ya no se pierden toques), descartar una toma
+  tocando su miniatura, linterna cuando el lente la soporta.
+- Miniaturas guardadas aparte para las grillas; deslizar entre fotos en el visor.
+- Orden de las fotos al reabrir: IndexedDB las devolvía por UUID (orden aleatorio).
+- Diálogos propios en vez de alert/confirm/prompt; "Deshacer" al borrar fotos.
+- Botones de 44 px; `.camera-side[hidden]` (el botón de lente se veía siempre).
+- Mover renombra fotos con nombre automático; `registro.json` en la exportación;
+  aviso de versión nueva. Bump de `sw.js` a v29.
+
+**Resultado**: verificado con Chrome headless (Playwright) con `getUserMedia` mockeado:
+navegación en 4 recorridos (crear carpeta, cámara desde el inicio, subcarpetas con atrás
+del sistema), respaldo y restauración en un perfil limpio, ráfaga de 5 toques seguidos,
+deslizar, deshacer, orden tras recargar y capturas de cada pantalla. Sin errores de
+consola. **Falta confirmar en el teléfono**: linterna (no hay hardware en la prueba),
+compartir el respaldo con `navigator.share` y que Chrome conceda el almacenamiento
+persistente a la PWA instalada.
