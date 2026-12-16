@@ -249,6 +249,7 @@ async function loadAll() {
     if (nameToId) await migratePhotoFolders(nameToId);
     await rescueOrphanPhotos();
     await backfillSequences();
+    state.photos.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || bySequence(a, b));
     state.lastBackup = await idbGetMeta("lastBackup");
   } catch (error) {
     console.error(error);
@@ -259,7 +260,11 @@ async function loadAll() {
 function folderById(id) { return state.folders.find((folder) => folder.id === id) || null; }
 function childFolders(parentId) { return state.folders.filter((folder) => folder.parentId === parentId); }
 function descendantIds(id) { const direct = childFolders(id).map((folder) => folder.id); return direct.concat(direct.flatMap((childId) => descendantIds(childId))); }
-function photosIn(folderId) { return state.photos.filter((photo) => photo.folderId === folderId); }
+// IndexedDB devuelve las fotos ordenadas por id, y el id es aleatorio: sin ordenar,
+// al reabrir la app la grilla (y la exportación) quedaba mezclada. El orden es el de
+// la numeración de la carpeta.
+function bySequence(a, b) { return (a.seq || 0) - (b.seq || 0) || String(a.createdAt).localeCompare(String(b.createdAt)); }
+function photosIn(folderId) { return state.photos.filter((photo) => photo.folderId === folderId).sort(bySequence); }
 function countPhotosRecursive(id) { const ids = new Set([id, ...descendantIds(id)]); return state.photos.filter((photo) => ids.has(photo.folderId)).length; }
 function folderPath(id) {
   const names = [];
@@ -1611,7 +1616,7 @@ $("#exportFolderList").addEventListener("change", (event) => {
 });
 function photosUnder(folderIds) {
   const all = new Set(folderIds.flatMap((id) => [id, ...descendantIds(id)]));
-  return state.photos.filter((photo) => all.has(photo.folderId));
+  return state.photos.filter((photo) => all.has(photo.folderId)).sort(bySequence);
 }
 async function runExport(photos, scopeName) {
   const button = $("#exportButton");
@@ -1651,7 +1656,7 @@ $("#confirmExport").onclick = async () => {
   const checkboxes = [...$("#exportFolderList").querySelectorAll("input[type=checkbox]")];
   const selectedIds = checkboxes.filter((box) => box.checked).map((box) => box.value);
   if (!selectedIds.length) { showError("Seleccioná al menos una carpeta."); return; }
-  const photos = state.photos.filter((photo) => selectedIds.includes(photo.folderId));
+  const photos = state.photos.filter((photo) => selectedIds.includes(photo.folderId)).sort(bySequence);
   if (!photos.length) { showError("No hay fotos para exportar en esa selección."); return; }
   $("#exportDialog").close();
   const scopeName = selectedIds.length === state.folders.length ? "todo" : selectedIds.length === 1 ? sanitizeFileName(folderById(selectedIds[0])?.name) : "seleccion";
