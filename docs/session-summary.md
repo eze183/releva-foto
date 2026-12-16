@@ -661,3 +661,18 @@ deslizar, deshacer, orden tras recargar y capturas de cada pantalla. Sin errores
 consola. **Falta confirmar en el teléfono**: linterna (no hay hardware en la prueba),
 compartir el respaldo con `navigator.share` y que Chrome conceda el almacenamiento
 persistente a la PWA instalada.
+
+## Sesión 16 — Dictado por voz (16/12/2026)
+
+**Pedido**: "redactar lo que voy viendo así no tengo que escribirlo en un papel".
+
+**Se hizo**: micrófono en la cámara (a la izquierda del cambio de cámara) que dicta la
+nota de la última foto, con el texto reconocido en vivo en una franja sobre la tira y
+una marca de nota en la miniatura; botón "Dictar" en "Datos de la foto" y en la nota de
+carpeta, que agrega al texto. Dictado sin conexión cuando el teléfono lo soporta
+(decisión #28). Bump de `sw.js` a v30.
+
+**Resultado**: verificado en Chrome headless con un `SpeechRecognition` simulado (texto
+parcial en vivo, nota guardada, segundo dictado que agrega, error de red, dictado en el
+diálogo). El reconocimiento real (permiso de micrófono, calidad en español, sin señal)
+**falta probarlo en el teléfono**.

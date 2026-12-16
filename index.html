@@ -207,9 +207,13 @@
         <video id="cameraStream" playsinline autoplay muted></video>
         <div id="cameraFlash" class="camera-flash"></div>
       </div>
+      <div id="cameraDictation" class="camera-dictation" aria-live="polite" hidden></div>
       <div id="cameraStrip" class="camera-strip" hidden></div>
       <div class="camera-controls">
         <div class="camera-controls-side">
+          <button id="cameraMic" class="camera-side" aria-label="Dictar nota de la última foto" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>
+          </button>
           <button id="cameraLens" class="camera-side" aria-label="Elegir lente" hidden>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>
           </button>
@@ -285,6 +289,7 @@
         <h3 id="folderNoteTitle">Nota de la carpeta</h3>
         <p class="dialog-hint">Contexto que vale para todo el conjunto: fecha, quién estaba, cómo se accede, qué falta.</p>
         <textarea id="folderNoteInput" rows="4" placeholder="Ej. Relevamiento 10/08, presente el propietario. Falta ver el fondo."></textarea>
+        <div class="dictate-row"><button type="button" class="dictate-button" data-dictate="folderNoteInput" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg> Dictar</button><small id="folderNoteInputLive" class="dictation-live" aria-live="polite" hidden></small></div>
         <div class="dialog-actions"><button value="cancel">Cancelar</button><button id="confirmFolderNote" type="button">Guardar</button></div>
       </form>
     </dialog>
@@ -309,6 +314,7 @@
         <h3>Datos de la foto</h3>
         <label>Nombre<input id="editName" required /></label>
         <label>Nota<textarea id="editNote" rows="3" placeholder="Observaciones del relevamiento..."></textarea></label>
+        <div class="dictate-row"><button type="button" class="dictate-button" data-dictate="editNote" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg> Dictar</button><small id="editNoteLive" class="dictation-live" aria-live="polite" hidden></small></div>
         <div id="quickNotes" class="quick-notes" hidden></div>
         <div class="dialog-actions"><button type="button" id="editCancel">Cancelar</button><button id="confirmPhotoEdit" type="submit">Guardar</button></div>
       </form>

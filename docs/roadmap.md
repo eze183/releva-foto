@@ -124,6 +124,9 @@ copia de seguridad, cola de ráfaga, miniaturas, deslizar en el visor)._
 - [x] Ráfaga con cola de guardado, descartar una toma desde la tira, linterna.
 - [x] Miniaturas livianas en las grillas; deslizar entre fotos en el visor ("N de M").
 - [x] Borrar fotos con "Deshacer" (decisión #27); diálogos propios en vez de los nativos.
+- [x] **Dictado por voz**: micrófono en la cámara (dicta la nota de la última foto) y
+      botón "Dictar" en las ventanas de nota. Necesita señal salvo que Chrome tenga el
+      paquete de español para el dispositivo (decisión #28). **Falta probar en el teléfono.**
 
 ## Pendiente de confirmar por el usuario
 
@@ -156,8 +159,6 @@ copia de seguridad, cola de ráfaga, miniaturas, deslizar en el visor)._
       una foto para liberar el original a costa de perder la re-edición).
 - [ ] Deshacer un movimiento o un borrado de anotación (hoy "Deshacer" sólo quita la
       última marca agregada, no revierte un ajuste).
-- [ ] Dictado por voz para las notas (propuesto en la sesión 15, pendiente de decidir
-      dónde va el botón).
 - [ ] Foto a resolución completa del sensor (`ImageCapture.takePhoto()`) en vez del
       cuadro del video (máx. 2560×1440): más detalle, pero más lenta en ráfaga y más
       pesada; probar en el teléfono antes.
