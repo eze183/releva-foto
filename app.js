@@ -110,7 +110,7 @@ function deletePhotosWithUndo(ids) {
     },
   });
 }
-function flushPendingDeletes() { [...pendingPhotoDeletes].forEach((pending) => pending.commit()); }
+function flushPendingDeletes() { return Promise.all([...pendingPhotoDeletes].map((pending) => pending.commit())); }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushPendingDeletes(); });
 
 // --- IndexedDB: fotos como Blob (no base64) y lista de carpetas en "meta". ---
@@ -1334,8 +1334,15 @@ async function applyPhotoTarget(targetId) {
         await idbPutPhoto(copy);
         state.photos.push(copy);
       } else {
+        // Copiar ya renombraba según la carpeta destino y mover no: quedaba
+        // "Manzana 3 - 004" dentro de "Manzana 5", y así salía en el zip. Solo se
+        // renombra si el nombre era el automático; uno escrito a mano se respeta.
+        const source = folderById(photo.folderId);
+        const wasAutoNamed = source && photo.name === autoName(source, photo.seq);
+        const seq = nextSeqFor(target.id);
         photo.folderId = target.id;
-        photo.seq = nextSeqFor(target.id);
+        photo.seq = seq;
+        if (wasAutoNamed) photo.name = autoName(target, seq);
         await idbPutPhoto(photo);
       }
     }
@@ -1592,6 +1599,7 @@ async function buildExportZip(photos) {
   const zip = new JSZip();
   const usedNames = new Map();
   const rows = [["Nombre", "Carpeta", "Nota de la foto", "Nota de la carpeta", "Fecha"]];
+  const entries = [];
   for (const photo of photos) {
     const pathNames = folderPath(photo.folderId);
     const folderNote = folderById(photo.folderId)?.note || "";
@@ -1605,7 +1613,11 @@ async function buildExportZip(photos) {
     used.add(fileName); usedNames.set(dir, used);
     zip.file(`${dir}/${fileName}`, photo.blob);
     rows.push([photo.name, pathNames.join(" / "), photo.note || "", folderNote, formatDate(photo.createdAt)]);
+    entries.push({ archivo: `${dir}/${fileName}`, nombre: photo.name, carpeta: pathNames, notaFoto: photo.note || "", notaCarpeta: folderNote, fecha: photo.createdAt, marcas: (photo.marks || []).length });
   }
+  // Lo mismo que registro.csv pero legible por programas (pensado para la app de
+  // informes): rutas dentro del zip, notas y fecha ISO, sin depender de ; ni comillas.
+  zip.file("registro.json", JSON.stringify({ app: "releva-foto", exportado: new Date().toISOString(), fotos: entries }, null, 1));
   const csv = rows.map((row) => row.map(csvEscape).join(";")).join("\r\n");
   zip.file("registro.csv", "﻿" + csv);
   // La nota de carpeta también va como archivo suelto dentro de su propia carpeta:
@@ -1893,4 +1905,20 @@ async function renderStorageInfo() {
   renderStorageInfo();
   backfillThumbs();
 })();
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+// Aviso de versión nueva: el service worker sirve todo desde la caché, así que una
+// actualización solo se ve al recargar. Cuando se instala una versión nueva (y no es
+// la primera instalación) se ofrece recargar, y al volver a la app se busca si hay.
+if ("serviceWorker" in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register("sw.js").then((registration) => {
+    registration.addEventListener("updatefound", () => {
+      const worker = registration.installing;
+      if (!worker || !hadController) return;
+      worker.addEventListener("statechange", () => {
+        if (worker.state !== "activated") return;
+        toast("Hay una versión nueva de la app", true, { label: "Actualizar", run: async () => { await flushPendingDeletes(); location.reload(); } });
+      });
+    });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") registration.update().catch(() => {}); });
+  }).catch(() => {});
+}
