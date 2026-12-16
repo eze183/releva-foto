@@ -3,7 +3,7 @@ const state = {
   photos: [], folders: [], activeFolderId: null, search: "",
   activePhoto: null, editorPhoto: null,
   tool: null, color: "#ec3013", annotations: [], selectedAnnotationId: null, drawing: false,
-  cameraStream: null, facingMode: "environment", cameraZoom: 1, capturing: false,
+  cameraStream: null, facingMode: "environment", cameraZoom: 1, pendingShots: 0, torchOn: false,
   captureFolderId: null, burst: [],
   rearDeviceId: localStorage.getItem(LENS_STORAGE_KEY) || null, rearCameras: [],
   folderSelection: new Set(), folderSelectMode: false,
@@ -435,6 +435,24 @@ function setupCameraZoom(stream) {
   cameraZoomInfo.minZ = cameraZoomInfo.hasHardwareZoom ? caps.zoom.min : 1;
   cameraZoomInfo.maxZ = cameraZoomInfo.hasHardwareZoom ? caps.zoom.max : 4;
   $("#cameraStream").style.transform = "scale(1)";
+  // Linterna: entretechos, cielorrasos y sótanos suelen estar a oscuras. Solo aparece
+  // si el lente abierto la soporta (en Chrome Android, la cámara trasera principal).
+  state.torchOn = false;
+  $("#cameraTorch").hidden = !caps.torch;
+  $("#cameraTorch").classList.remove("active");
+}
+async function toggleTorch() {
+  const track = cameraZoomInfo.track;
+  if (!track) return;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: !state.torchOn }] });
+    state.torchOn = !state.torchOn;
+    $("#cameraTorch").classList.toggle("active", state.torchOn);
+    $("#cameraTorch").setAttribute("aria-pressed", String(state.torchOn));
+  } catch (error) {
+    console.error(error);
+    toast("Este lente no permite usar la linterna");
+  }
 }
 (function initCameraZoomGestures() {
   const video = $("#cameraStream");
@@ -475,9 +493,26 @@ async function savePhotoBlob(blob, folderId) {
 }
 function renderBurst() {
   const strip = $("#cameraStrip");
-  $("#cameraCounter").textContent = String(state.burst.length);
+  $("#cameraCounter").textContent = String(state.burst.length + state.pendingShots);
   strip.hidden = state.burst.length === 0;
-  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<img src="${urlFor(photo)}" alt="${esc(photo.name)}">`).join("");
+  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${urlFor(photo)}" alt=""></button>`).join("");
+}
+// Una toma movida o repetida se descarta ahí mismo, sin salir de la cámara a buscarla.
+async function discardBurstPhoto(id) {
+  const photo = state.burst.find((item) => item.id === id);
+  if (!photo) return;
+  if (!(await askConfirm("Descartar toma", `¿Borrar "${photo.name}"?`, "Borrar", true))) return;
+  try {
+    await idbDeletePhoto(id);
+    releaseUrl(id);
+    state.photos = state.photos.filter((item) => item.id !== id);
+    state.burst = state.burst.filter((item) => item.id !== id);
+    renderBurst();
+    toast("Toma descartada");
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo borrar la foto.");
+  }
 }
 function flashCamera() {
   const flash = $("#cameraFlash");
@@ -485,8 +520,15 @@ function flashCamera() {
   void flash.offsetWidth;
   flash.classList.add("on");
 }
+// Ráfaga con cola: el cuadro se toma en el momento del toque (rápido) y la
+// compresión + escritura en IndexedDB (lento) se encadenan una detrás de otra. Antes
+// un toque mientras se guardaba la foto anterior se ignoraba en silencio y se
+// perdían tomas sin darse cuenta. La cola es en serie para que la numeración no se
+// pise, y tiene un tope para no llenar la memoria con cuadros sin comprimir.
+const MAX_PENDING_SHOTS = 6;
+let saveChain = Promise.resolve();
 function capturePhoto() {
-  if (state.capturing) return;
+  if (state.pendingShots >= MAX_PENDING_SHOTS) { toast("Guardando fotos, esperá un segundo..."); return; }
   const video = $("#cameraStream");
   const w = video.videoWidth, h = video.videoHeight;
   if (!w || !h) { showError("La cámara todavía no está lista. Probá de nuevo."); return; }
@@ -497,21 +539,28 @@ function capturePhoto() {
   const shot = document.createElement("canvas");
   shot.width = Math.round(sw); shot.height = Math.round(sh);
   shot.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, shot.width, shot.height);
-  state.capturing = true;
   flashCamera();
-  shot.toBlob(async (blob) => {
+  const folderId = state.captureFolderId;
+  const burst = state.burst;
+  state.pendingShots++;
+  renderBurst();
+  saveChain = saveChain.then(async () => {
     try {
+      const blob = await new Promise((resolve) => shot.toBlob(resolve, "image/jpeg", 0.92));
       if (!blob) throw new Error("sin blob");
-      const photo = await savePhotoBlob(blob, state.captureFolderId);
-      state.burst.push(photo);
-      renderBurst();
+      const photo = await savePhotoBlob(blob, folderId);
+      burst.push(photo);
     } catch (error) {
       console.error(error);
       showError("No se pudo guardar la foto. Verificá el espacio disponible en el navegador.");
     } finally {
-      state.capturing = false;
+      state.pendingShots--;
+      renderBurst();
+      // Si se tocó "Listo" con fotos todavía en cola, la carpeta ya se mostró sin
+      // ellas: se refresca a medida que terminan de guardarse.
+      if ($("#cameraOverlay").hidden) refreshCurrentList();
     }
-  }, "image/jpeg", 0.92);
+  });
 }
 async function flipCamera() {
   state.facingMode = state.facingMode === "environment" ? "user" : "environment";
@@ -1377,6 +1426,8 @@ $("#cameraCancel").onclick = requestBack;
 $("#cameraDone").onclick = requestBack;
 $("#cameraFlip").onclick = flipCamera;
 $("#cameraLens").onclick = openLensPicker;
+$("#cameraTorch").onclick = toggleTorch;
+$("#cameraStrip").onclick = (event) => { const thumb = event.target.closest("[data-burst-id]"); if (thumb) discardBurstPhoto(thumb.dataset.burstId); };
 $("#importButton").onclick = () => $("#libraryInput").click();
 // Fallback: si getUserMedia no está disponible se abre la cámara nativa, y ahí la
 // carpeta destino es la que se eligió al pedir la cámara, no la que esté abierta.
