@@ -51,7 +51,11 @@ async function idbTx(storeName, mode, run) {
     const store = tx.objectStore(storeName);
     const request = run(store);
     tx.oncomplete = () => resolve(request instanceof IDBRequest ? request.result : request);
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error("Error de almacenamiento"));
+    // Sin espacio, el navegador aborta la transacción (QuotaExceededError) y no
+    // siempre dispara "error": sin esto la promesa quedaba colgada para siempre y el
+    // disparador de la cámara dejaba de responder sin mostrar ningún mensaje.
+    tx.onabort = () => reject(tx.error || new Error("Transacción abortada"));
   });
 }
 function idbGetAllPhotos() { return idbTx("photos", "readonly", (store) => store.getAll()); }
@@ -223,6 +227,7 @@ function photoCardHTML(photo, subtitle) {
 }
 
 function renderHome() {
+  renderStorageInfo();
   $("#photoCount").textContent = `${state.photos.length} ${state.photos.length === 1 ? "foto" : "fotos"}`;
   const query = state.search.trim().toLowerCase();
   $("#homeBrowse").hidden = !!query;
@@ -1539,8 +1544,36 @@ document.querySelectorAll("dialog").forEach((dialog) => {
   }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
 });
 
+// --- Protección del almacenamiento ---
+// Por defecto el almacenamiento del navegador es "best-effort": si el teléfono se
+// queda sin espacio, Chrome puede borrar los datos de la app sin avisar, y acá las
+// fotos no existen en ningún otro lado. persist() le pide que no los toque (Chrome lo
+// concede solo, sin cartel, a las PWA instaladas o muy usadas).
+async function protectStorage() {
+  if (!navigator.storage || !navigator.storage.persist) return;
+  try { if (!(await navigator.storage.persisted())) await navigator.storage.persist(); }
+  catch (error) { console.warn("No se pudo pedir almacenamiento persistente:", error); }
+}
+function formatBytes(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0).replace(".", ",")} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
+}
+async function renderStorageInfo() {
+  const node = $("#storageInfo");
+  if (!node || !navigator.storage || !navigator.storage.estimate) return;
+  try {
+    const { usage = 0 } = await navigator.storage.estimate();
+    const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : true;
+    node.textContent = `${formatBytes(usage)} en este teléfono${persisted ? "" : " · el navegador podría borrarlas si falta espacio"}`;
+    node.classList.toggle("warn", !persisted);
+  } catch (error) { console.warn(error); }
+}
+
 (async function init() {
   await loadAll();
   renderHome();
+  await protectStorage();
+  renderStorageInfo();
 })();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
