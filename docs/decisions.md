@@ -824,3 +824,23 @@ estructura), acción `export` en `#folderActionsDialog`. `styles.css` — bloque
 listener `change` de `#exportFolderList`, y los cambios en `toggleFolderSelection()`,
 `togglePhotoSelection()`, `exitFolderSelectMode()`, `exitPhotoSelectMode()`,
 `closeTopLayer()` y `goHome()`.
+
+## 26. Copia de seguridad aparte de la exportación, y restauración que solo suma
+
+**Decisión**: la exportación (.zip con fotos + registro.csv/json) sigue siendo para
+entregar el trabajo. La copia de seguridad es otro archivo, con `respaldo.json` que
+refleja IndexedDB tal cual (ids, `marks`, `originalBlob`), y restaurar **solo agrega**
+lo que no existe por id: nunca borra ni pisa.
+
+**Por qué**: el único resguardo de las fotos era el navegador del teléfono. Restaurar
+reemplazando sería más simple, pero un toque equivocado borraría trabajo hecho después
+de la copia. Sumando, restaurar dos veces la misma copia no duplica nada.
+
+## 27. Borrar fotos con "Deshacer" en vez de confirmación previa
+
+**Decisión**: borrar fotos (visor o selección) las saca de la vista al instante y las
+borra de IndexedDB a los ~6 s, o antes si la app pasa a segundo plano. Las carpetas
+siguen pidiendo confirmación porque arrastran subcarpetas y muchas fotos.
+
+**Por qué**: en el relevamiento se borran tomas repetidas seguido; preguntar cada vez
+suma un toque, y el error real (borrar la equivocada) se resuelve mejor deshaciendo.

@@ -3,12 +3,13 @@ const state = {
   photos: [], folders: [], activeFolderId: null, search: "",
   activePhoto: null, editorPhoto: null,
   tool: null, color: "#ec3013", annotations: [], selectedAnnotationId: null, drawing: false,
-  cameraStream: null, facingMode: "environment", cameraZoom: 1, capturing: false,
+  cameraStream: null, facingMode: "environment", cameraZoom: 1, pendingShots: 0, torchOn: false,
   captureFolderId: null, burst: [],
   rearDeviceId: localStorage.getItem(LENS_STORAGE_KEY) || null, rearCameras: [],
   folderSelection: new Set(), folderSelectMode: false,
   photoSelection: new Set(), photoSelectMode: false, photoMoveMode: null,
   pendingParentId: null, actionsFolderId: null, afterFolderPick: null,
+  lastBackup: null,
 };
 const $ = (selector) => document.querySelector(selector);
 const views = ["galleryView", "folderView", "editorView", "detailView"];
@@ -17,15 +18,100 @@ const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&
 // HTML (y en atributos) — sin esto, una comilla o un & rompe la grilla entera.
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ESCAPES[char]);
 
-function showError(message) { alert(message); }
+function showError(message) {
+  $("#alertMessage").textContent = message;
+  if (!$("#alertDialog").open) $("#alertDialog").showModal();
+}
+// Diálogos propios en vez de confirm()/prompt() del navegador: en la app instalada
+// los nativos se ven fuera de lugar, el de texto es chico y no respeta el estilo del
+// resto. Ambos devuelven una promesa; cerrar con atrás o Cancelar cuenta como "no".
+function askConfirm(title, message, okLabel = "Aceptar", danger = false) {
+  return new Promise((resolve) => {
+    const dialog = $("#confirmDialog");
+    $("#confirmTitle").textContent = title;
+    $("#confirmMessage").textContent = message;
+    const ok = $("#confirmOk");
+    ok.textContent = okLabel;
+    ok.classList.toggle("danger", danger);
+    let result = false;
+    ok.onclick = () => { result = true; dialog.close(); };
+    dialog.addEventListener("close", () => resolve(result), { once: true });
+    dialog.showModal();
+  });
+}
+function askText(title, { value = "", placeholder = "", okLabel = "Aceptar", hint = "" } = {}) {
+  return new Promise((resolve) => {
+    const dialog = $("#textDialog");
+    const input = $("#textDialogInput");
+    $("#textDialogTitle").textContent = title;
+    $("#textDialogHint").textContent = hint;
+    $("#textDialogHint").hidden = !hint;
+    input.value = value;
+    input.placeholder = placeholder;
+    $("#textDialogOk").textContent = okLabel;
+    let result = null;
+    const accept = () => { result = input.value.trim() || null; dialog.close(); };
+    $("#textDialogOk").onclick = accept;
+    input.onkeydown = (event) => { if (event.key === "Enter") { event.preventDefault(); accept(); } };
+    dialog.addEventListener("close", () => resolve(result), { once: true });
+    dialog.showModal();
+    setTimeout(() => { input.focus(); input.select(); }, 50);
+  });
+}
 let toastTimer = null;
-function toast(message, sticky) {
+// action: { label, run } agrega un botón al aviso (ej. "Deshacer") y lo deja más tiempo.
+function toast(message, sticky, action) {
   const node = $("#toast");
   node.textContent = message;
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "toast-action";
+    button.textContent = action.label;
+    button.onclick = () => { node.hidden = true; clearTimeout(toastTimer); action.run(); };
+    node.append(button);
+  }
   node.hidden = false;
   clearTimeout(toastTimer);
-  if (!sticky) toastTimer = setTimeout(() => { node.hidden = true; }, 2200);
+  if (!sticky) toastTimer = setTimeout(() => { node.hidden = true; }, action ? UNDO_MS : 2200);
 }
+// Borrar fotos con "Deshacer" en vez de pedir confirmación: se sacan de la vista en el
+// momento y se borran de verdad recién cuando vence el aviso. Si la app pasa a segundo
+// plano antes, se borran ahí mismo (si no, reaparecerían al volver a abrirla).
+const UNDO_MS = 6000;
+const pendingPhotoDeletes = new Set();
+function deletePhotosWithUndo(ids) {
+  const removed = state.photos.filter((photo) => ids.includes(photo.id));
+  if (!removed.length) return;
+  state.photos = state.photos.filter((photo) => !ids.includes(photo.id));
+  const pending = { removed, timer: null };
+  const commit = async () => {
+    if (!pendingPhotoDeletes.delete(pending)) return;
+    clearTimeout(pending.timer);
+    for (const photo of removed) {
+      try { await idbDeletePhoto(photo.id); releaseUrl(photo.id); }
+      catch (error) { console.error(error); showError("No se pudo eliminar alguna foto."); }
+    }
+    renderStorageInfo();
+  };
+  pending.commit = commit;
+  pending.timer = setTimeout(commit, UNDO_MS + 500);
+  pendingPhotoDeletes.add(pending);
+  const n = removed.length;
+  toast(`${n} ${n === 1 ? "foto eliminada" : "fotos eliminadas"}`, false, {
+    label: "Deshacer",
+    run: () => {
+      if (!pendingPhotoDeletes.delete(pending)) return;
+      clearTimeout(pending.timer);
+      state.photos.push(...removed);
+      if ($("#detailView").classList.contains("active")) return;
+      refreshCurrentList();
+      toast(n === 1 ? "Foto recuperada" : "Fotos recuperadas");
+    },
+  });
+}
+function flushPendingDeletes() { return Promise.all([...pendingPhotoDeletes].map((pending) => pending.commit())); }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushPendingDeletes(); });
 
 // --- IndexedDB: fotos como Blob (no base64) y lista de carpetas en "meta". ---
 const DB_NAME = "releva-foto";
@@ -51,7 +137,11 @@ async function idbTx(storeName, mode, run) {
     const store = tx.objectStore(storeName);
     const request = run(store);
     tx.oncomplete = () => resolve(request instanceof IDBRequest ? request.result : request);
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error("Error de almacenamiento"));
+    // Sin espacio, el navegador aborta la transacción (QuotaExceededError) y no
+    // siempre dispara "error": sin esto la promesa quedaba colgada para siempre y el
+    // disparador de la cámara dejaba de responder sin mostrar ningún mensaje.
+    tx.onabort = () => reject(tx.error || new Error("Transacción abortada"));
   });
 }
 function idbGetAllPhotos() { return idbTx("photos", "readonly", (store) => store.getAll()); }
@@ -61,6 +151,8 @@ async function idbGetFolders() {
   const record = await idbTx("meta", "readonly", (store) => store.get("folders"));
   return record ? record.value : null;
 }
+async function idbGetMeta(key) { const record = await idbTx("meta", "readonly", (store) => store.get(key)); return record ? record.value : null; }
+function idbSetMeta(key, value) { return idbTx("meta", "readwrite", (store) => store.put({ key, value })); }
 function idbSetFolders(list) { return idbTx("meta", "readwrite", (store) => store.put({ key: "folders", value: list })); }
 function saveFolders() { return idbSetFolders(state.folders).catch((error) => { console.error(error); showError("No se pudieron guardar los cambios de carpetas."); }); }
 
@@ -142,12 +234,57 @@ async function backfillSequences() {
 }
 
 const objectUrls = new Map();
+const thumbUrls = new Map();
 function urlFor(photo) {
   if (!objectUrls.has(photo.id)) objectUrls.set(photo.id, URL.createObjectURL(photo.blob));
   return objectUrls.get(photo.id);
 }
+// Las grillas usan una miniatura chica guardada aparte: decodificar decenas de fotos
+// de 2560 px solo para mostrarlas a 180 px hacía lento el scroll y, en teléfonos de
+// gama media, Chrome podía recargar la página por memoria. Si una foto todavía no
+// tiene miniatura (vieja o restaurada) se usa la completa hasta que se genere.
+function thumbFor(photo) {
+  if (!photo.thumb) return urlFor(photo);
+  if (!thumbUrls.has(photo.id)) thumbUrls.set(photo.id, URL.createObjectURL(photo.thumb));
+  return thumbUrls.get(photo.id);
+}
 function releaseUrl(id) {
   if (objectUrls.has(id)) { URL.revokeObjectURL(objectUrls.get(id)); objectUrls.delete(id); }
+  if (thumbUrls.has(id)) { URL.revokeObjectURL(thumbUrls.get(id)); thumbUrls.delete(id); }
+}
+const THUMB_SHORT_SIDE = 420;
+async function thumbFromSource(source, width, height) {
+  const ratio = Math.min(1, THUMB_SHORT_SIDE / Math.min(width, height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(width * ratio));
+  canvas.height = Math.max(1, Math.round(height * ratio));
+  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.8));
+}
+async function makeThumb(blob) {
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const thumb = await thumbFromSource(bitmap, bitmap.width, bitmap.height);
+    bitmap.close();
+    return thumb;
+  } catch (error) {
+    console.warn("No se pudo generar la miniatura:", error);
+    return null;
+  }
+}
+// Fotos anteriores a las miniaturas (o restauradas de una copia): se generan de a una
+// en segundo plano, sin bloquear la app, y la lista se refresca al final.
+async function backfillThumbs() {
+  const missing = state.photos.filter((photo) => !photo.thumb);
+  if (!missing.length) return;
+  for (const photo of missing) {
+    if (!state.photos.includes(photo)) continue;
+    const thumb = await makeThumb(photo.blob);
+    if (!thumb) continue;
+    photo.thumb = thumb;
+    try { await idbPutPhoto(photo); } catch (error) { console.warn(error); return; }
+  }
+  if (!document.querySelector("dialog[open]") && !state.folderSelectMode && !state.photoSelectMode) refreshCurrentList();
 }
 
 async function loadAll() {
@@ -161,6 +298,8 @@ async function loadAll() {
     if (nameToId) await migratePhotoFolders(nameToId);
     await rescueOrphanPhotos();
     await backfillSequences();
+    state.photos.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || bySequence(a, b));
+    state.lastBackup = await idbGetMeta("lastBackup");
   } catch (error) {
     console.error(error);
     showError("No se pudo abrir el almacenamiento local. Los registros previos podrían no cargar.");
@@ -170,7 +309,11 @@ async function loadAll() {
 function folderById(id) { return state.folders.find((folder) => folder.id === id) || null; }
 function childFolders(parentId) { return state.folders.filter((folder) => folder.parentId === parentId); }
 function descendantIds(id) { const direct = childFolders(id).map((folder) => folder.id); return direct.concat(direct.flatMap((childId) => descendantIds(childId))); }
-function photosIn(folderId) { return state.photos.filter((photo) => photo.folderId === folderId); }
+// IndexedDB devuelve las fotos ordenadas por id, y el id es aleatorio: sin ordenar,
+// al reabrir la app la grilla (y la exportación) quedaba mezclada. El orden es el de
+// la numeración de la carpeta.
+function bySequence(a, b) { return (a.seq || 0) - (b.seq || 0) || String(a.createdAt).localeCompare(String(b.createdAt)); }
+function photosIn(folderId) { return state.photos.filter((photo) => photo.folderId === folderId).sort(bySequence); }
 function countPhotosRecursive(id) { const ids = new Set([id, ...descendantIds(id)]); return state.photos.filter((photo) => ids.has(photo.folderId)).length; }
 function folderPath(id) {
   const names = [];
@@ -219,10 +362,12 @@ function photoCardHTML(photo, subtitle) {
   const selected = state.photoSelection.has(photo.id) ? " selected" : "";
   const flag = photo.note ? `<span class="photo-note-flag" aria-label="Con nota">${NOTE_ICON}</span>` : "";
   const caption = photo.note ? `<small class="card-note">${esc(photo.note)}</small>` : subtitle ? `<small>${esc(subtitle)}</small>` : "";
-  return `<button class="photo-card${selected}" data-id="${esc(photo.id)}"><img src="${urlFor(photo)}" alt="${esc(photo.name)}" loading="lazy">${flag}<div><strong>${esc(photo.name)}</strong>${caption}</div></button>`;
+  return `<button class="photo-card${selected}" data-id="${esc(photo.id)}"><img src="${thumbFor(photo)}" alt="${esc(photo.name)}" loading="lazy">${flag}<div><strong>${esc(photo.name)}</strong>${caption}</div></button>`;
 }
 
 function renderHome() {
+  renderStorageInfo();
+  renderBackupStatus();
   $("#photoCount").textContent = `${state.photos.length} ${state.photos.length === 1 ? "foto" : "fotos"}`;
   const query = state.search.trim().toLowerCase();
   $("#homeBrowse").hidden = !!query;
@@ -256,6 +401,7 @@ function showFolderView() {
   $("#photoGrid").innerHTML = photos.map((photo) => photoCardHTML(photo)).join("");
   $("#emptyState").hidden = photos.length > 0 || subfolders.length > 0;
   showView("folderView");
+  ensureFolderLayer();
 }
 // "Registros" en la barra inferior puede tocarse desde varios niveles de profundidad
 // a la vez (carpetas anidadas, marcando una foto) — hay que volver directo al inicio,
@@ -388,6 +534,24 @@ function setupCameraZoom(stream) {
   cameraZoomInfo.minZ = cameraZoomInfo.hasHardwareZoom ? caps.zoom.min : 1;
   cameraZoomInfo.maxZ = cameraZoomInfo.hasHardwareZoom ? caps.zoom.max : 4;
   $("#cameraStream").style.transform = "scale(1)";
+  // Linterna: entretechos, cielorrasos y sótanos suelen estar a oscuras. Solo aparece
+  // si el lente abierto la soporta (en Chrome Android, la cámara trasera principal).
+  state.torchOn = false;
+  $("#cameraTorch").hidden = !caps.torch;
+  $("#cameraTorch").classList.remove("active");
+}
+async function toggleTorch() {
+  const track = cameraZoomInfo.track;
+  if (!track) return;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: !state.torchOn }] });
+    state.torchOn = !state.torchOn;
+    $("#cameraTorch").classList.toggle("active", state.torchOn);
+    $("#cameraTorch").setAttribute("aria-pressed", String(state.torchOn));
+  } catch (error) {
+    console.error(error);
+    toast("Este lente no permite usar la linterna");
+  }
 }
 (function initCameraZoomGestures() {
   const video = $("#cameraStream");
@@ -417,20 +581,39 @@ function finishCamera() {
   if (folderId) { state.activeFolderId = folderId; showFolderView(); }
   state.burst = [];
 }
-async function savePhotoBlob(blob, folderId) {
+async function savePhotoBlob(blob, folderId, thumb) {
   const folder = folderById(folderId);
   if (!folder) throw new Error("La carpeta destino ya no existe.");
+  if (!thumb) thumb = await makeThumb(blob);
   const seq = nextSeqFor(folder.id);
   const photo = { id: newId(), blob, name: autoName(folder, seq), folderId: folder.id, note: "", createdAt: new Date().toISOString(), seq };
+  if (thumb) photo.thumb = thumb;
   await idbPutPhoto(photo);
   state.photos.push(photo);
   return photo;
 }
 function renderBurst() {
   const strip = $("#cameraStrip");
-  $("#cameraCounter").textContent = String(state.burst.length);
+  $("#cameraCounter").textContent = String(state.burst.length + state.pendingShots);
   strip.hidden = state.burst.length === 0;
-  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<img src="${urlFor(photo)}" alt="${esc(photo.name)}">`).join("");
+  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${thumbFor(photo)}" alt=""></button>`).join("");
+}
+// Una toma movida o repetida se descarta ahí mismo, sin salir de la cámara a buscarla.
+async function discardBurstPhoto(id) {
+  const photo = state.burst.find((item) => item.id === id);
+  if (!photo) return;
+  if (!(await askConfirm("Descartar toma", `¿Borrar "${photo.name}"?`, "Borrar", true))) return;
+  try {
+    await idbDeletePhoto(id);
+    releaseUrl(id);
+    state.photos = state.photos.filter((item) => item.id !== id);
+    state.burst = state.burst.filter((item) => item.id !== id);
+    renderBurst();
+    toast("Toma descartada");
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo borrar la foto.");
+  }
 }
 function flashCamera() {
   const flash = $("#cameraFlash");
@@ -438,8 +621,15 @@ function flashCamera() {
   void flash.offsetWidth;
   flash.classList.add("on");
 }
+// Ráfaga con cola: el cuadro se toma en el momento del toque (rápido) y la
+// compresión + escritura en IndexedDB (lento) se encadenan una detrás de otra. Antes
+// un toque mientras se guardaba la foto anterior se ignoraba en silencio y se
+// perdían tomas sin darse cuenta. La cola es en serie para que la numeración no se
+// pise, y tiene un tope para no llenar la memoria con cuadros sin comprimir.
+const MAX_PENDING_SHOTS = 6;
+let saveChain = Promise.resolve();
 function capturePhoto() {
-  if (state.capturing) return;
+  if (state.pendingShots >= MAX_PENDING_SHOTS) { toast("Guardando fotos, esperá un segundo..."); return; }
   const video = $("#cameraStream");
   const w = video.videoWidth, h = video.videoHeight;
   if (!w || !h) { showError("La cámara todavía no está lista. Probá de nuevo."); return; }
@@ -450,21 +640,29 @@ function capturePhoto() {
   const shot = document.createElement("canvas");
   shot.width = Math.round(sw); shot.height = Math.round(sh);
   shot.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, shot.width, shot.height);
-  state.capturing = true;
   flashCamera();
-  shot.toBlob(async (blob) => {
+  const folderId = state.captureFolderId;
+  const burst = state.burst;
+  state.pendingShots++;
+  renderBurst();
+  saveChain = saveChain.then(async () => {
     try {
+      const blob = await new Promise((resolve) => shot.toBlob(resolve, "image/jpeg", 0.92));
       if (!blob) throw new Error("sin blob");
-      const photo = await savePhotoBlob(blob, state.captureFolderId);
-      state.burst.push(photo);
-      renderBurst();
+      const thumb = await thumbFromSource(shot, shot.width, shot.height);
+      const photo = await savePhotoBlob(blob, folderId, thumb);
+      burst.push(photo);
     } catch (error) {
       console.error(error);
       showError("No se pudo guardar la foto. Verificá el espacio disponible en el navegador.");
     } finally {
-      state.capturing = false;
+      state.pendingShots--;
+      renderBurst();
+      // Si se tocó "Listo" con fotos todavía en cola, la carpeta ya se mostró sin
+      // ellas: se refresca a medida que terminan de guardarse.
+      if ($("#cameraOverlay").hidden) refreshCurrentList();
     }
-  }, "image/jpeg", 0.92);
+  });
 }
 async function flipCamera() {
   state.facingMode = state.facingMode === "environment" ? "user" : "environment";
@@ -518,12 +716,27 @@ function openDetail(id, { reopen = false } = {}) {
   $("#detailName").textContent = photo.name;
   $("#detailFolder").textContent = folderPath(photo.folderId).join(" / ");
   renderDetailNote(photo);
-  $("#detailDate").textContent = formatDate(photo.createdAt);
+  const siblings = detailSiblings();
+  const position = siblings.findIndex((item) => item.id === photo.id);
+  $("#detailDate").textContent = `${siblings.length > 1 ? `${position + 1} de ${siblings.length} · ` : ""}${formatDate(photo.createdAt)}`;
   resetPhotoZoom();
   // "reopen" es volver desde el editor de marcado a la MISMA foto (la capa de detalle
   // ya estaba empujada al historial de antes) — no es una navegación nueva.
   if (!reopen) pushBackLayer();
   showView("detailView");
+}
+
+// Deslizar entre fotos en el visor: revisar un relevamiento de 40 fotos ya no es abrir
+// y cerrar cada una. El orden es el mismo de la grilla (más nueva primero). Cambiar de
+// foto no es una navegación nueva: el atrás sigue volviendo a la carpeta.
+function detailSiblings() { return state.activePhoto ? photosIn(state.activePhoto.folderId).slice().reverse() : []; }
+function stepDetail(delta) {
+  const siblings = detailSiblings();
+  const index = siblings.findIndex((item) => item.id === state.activePhoto?.id);
+  const next = siblings[index + delta];
+  if (!next) return false;
+  openDetail(next.id, { reopen: true });
+  return true;
 }
 
 // --- Zoom con pellizco sobre la foto en detalle: el navegador desactiva el
@@ -562,6 +775,7 @@ function clampPhotoZoom(wrapRect) {
   let pinchDist = 0, pinchStartScale = 1, pinchAnchor = null;
   let panStart = null, panOrigin = null;
   let lastTapTime = 0;
+  let swipe = null;
   wrap.addEventListener("touchstart", (e) => {
     const rect = wrap.getBoundingClientRect();
     computePhotoContentBox();
@@ -571,6 +785,7 @@ function clampPhotoZoom(wrapRect) {
       pinchStartScale = photoZoom.scale;
       pinchAnchor = { x: (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left, y: (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top };
       panStart = null;
+      swipe = null;
     } else if (e.touches.length === 1) {
       const now = Date.now();
       if (now - lastTapTime < 300) {
@@ -589,6 +804,7 @@ function clampPhotoZoom(wrapRect) {
       }
       lastTapTime = now;
       if (photoZoom.scale > 1) { panStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }; panOrigin = { x: photoZoom.x, y: photoZoom.y }; }
+      else swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: now, dx: 0, dy: 0 };
     }
   }, { passive: false });
   wrap.addEventListener("touchmove", (e) => {
@@ -603,6 +819,10 @@ function clampPhotoZoom(wrapRect) {
       photoZoom.y = pinchAnchor.y - localY * newScale;
       clampPhotoZoom(rect);
       applyPhotoZoom();
+    } else if (e.touches.length === 1 && swipe) {
+      swipe.dx = e.touches[0].clientX - swipe.x;
+      swipe.dy = e.touches[0].clientY - swipe.y;
+      if (Math.abs(swipe.dx) > Math.abs(swipe.dy)) { e.preventDefault(); $("#detailImage").style.transform = `translateX(${swipe.dx}px)`; }
     } else if (e.touches.length === 1 && panStart) {
       e.preventDefault();
       photoZoom.x = panOrigin.x + (e.touches[0].clientX - panStart.x);
@@ -612,10 +832,18 @@ function clampPhotoZoom(wrapRect) {
     }
   }, { passive: false });
   wrap.addEventListener("touchend", (e) => {
+    if (swipe && e.touches.length === 0) {
+      const { dx, dy, t } = swipe;
+      swipe = null;
+      const isSwipe = Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5 && Date.now() - t < 800;
+      // Deslizar a la izquierda muestra la siguiente, como en la galería de Android.
+      if (!(isSwipe && stepDetail(dx < 0 ? 1 : -1))) applyPhotoZoom();
+      return;
+    }
     if (e.touches.length < 2) pinchDist = 0;
     if (e.touches.length === 0) { panStart = null; if (photoZoom.scale <= 1) resetPhotoZoom(); }
   });
-  wrap.addEventListener("touchcancel", () => { pinchDist = 0; panStart = null; });
+  wrap.addEventListener("touchcancel", () => { pinchDist = 0; panStart = null; swipe = null; applyPhotoZoom(); });
 })();
 
 // --- Editor de marcado ---
@@ -780,26 +1008,28 @@ canvas.addEventListener("pointerdown", (event) => {
     interaction.longPressTimer = setTimeout(() => {
       if (!interaction || interaction.moved) return;
       interaction.longPressTimer = null;
-      if (confirm(`¿Eliminar este ${labelFor(hit.type)}?`)) {
+      interaction = null;
+      askConfirm("Eliminar marca", `¿Eliminar este ${labelFor(hit.type)}?`, "Eliminar", true).then((ok) => {
+        if (!ok) return;
         state.annotations = state.annotations.filter((a) => a.id !== hit.id);
         if (state.selectedAnnotationId === hit.id) state.selectedAnnotationId = null;
         fullRedraw();
-      }
-      interaction = null;
+      });
     }, 550);
     fullRedraw();
     return;
   }
   if (state.selectedAnnotationId) { state.selectedAnnotationId = null; fullRedraw(); }
   if (state.tool === "text") {
-    const label = prompt("Texto a agregar:");
-    if (label) {
-      const a = { id: newId(), type: "text", x: p.x, y: p.y, text: label, color: state.color, fontSize: Math.max(20, canvas.width / 23) };
+    const color = state.color;
+    deactivateTool();
+    askText("Texto sobre la foto", { placeholder: "Ej. Fisura", okLabel: "Agregar" }).then((label) => {
+      if (!label) return;
+      const a = { id: newId(), type: "text", x: p.x, y: p.y, text: label, color, fontSize: Math.max(20, canvas.width / 23) };
       state.annotations.push(a);
       state.selectedAnnotationId = a.id;
       fullRedraw();
-    }
-    deactivateTool();
+    });
     return;
   }
   if (state.tool === "arrow" || state.tool === "box") {
@@ -884,6 +1114,7 @@ $("#saveMarksButton").onclick = () => {
       if (!blob) throw new Error("sin blob");
       if (!photo.originalBlob) photo.originalBlob = photo.blob;
       photo.blob = blob;
+      photo.thumb = (await thumbFromSource(canvas, canvas.width, canvas.height)) || photo.thumb;
       photo.marks = cloneAnnotations(state.annotations);
       await idbPutPhoto(photo);
       releaseUrl(photo.id);
@@ -1015,7 +1246,7 @@ $("#folderSelectDelete").onclick = async () => {
   const ids = [...state.folderSelection];
   if (!ids.length) return;
   const label = ids.length > 1 ? `las ${ids.length} carpetas seleccionadas` : `la carpeta "${folderById(ids[0])?.name}"`;
-  if (!confirm(`¿Eliminar ${label}?${deletionWarning(ids)}`)) return;
+  if (!(await askConfirm("Eliminar carpetas", `¿Eliminar ${label}?${deletionWarning(ids)}`, "Eliminar", true))) return;
   for (const id of ids) await removeFolder(id);
   exitFolderSelectMode();
 };
@@ -1076,16 +1307,8 @@ $("#photoSelectAll").onclick = () => {
 $("#photoSelectDelete").onclick = async () => {
   const ids = [...state.photoSelection];
   if (!ids.length) return;
-  const label = ids.length > 1 ? `las ${ids.length} fotos seleccionadas` : "esta foto";
-  if (!confirm(`¿Eliminar ${label}?`)) return;
-  try {
-    for (const id of ids) { await idbDeletePhoto(id); releaseUrl(id); }
-    state.photos = state.photos.filter((photo) => !ids.includes(photo.id));
-    exitPhotoSelectMode();
-  } catch (error) {
-    console.error(error);
-    showError("No se pudieron eliminar las fotos.");
-  }
+  deletePhotosWithUndo(ids);
+  exitPhotoSelectMode();
 };
 function openPhotoTargetDialog(mode) {
   state.photoMoveMode = mode;
@@ -1111,8 +1334,15 @@ async function applyPhotoTarget(targetId) {
         await idbPutPhoto(copy);
         state.photos.push(copy);
       } else {
+        // Copiar ya renombraba según la carpeta destino y mover no: quedaba
+        // "Manzana 3 - 004" dentro de "Manzana 5", y así salía en el zip. Solo se
+        // renombra si el nombre era el automático; uno escrito a mano se respeta.
+        const source = folderById(photo.folderId);
+        const wasAutoNamed = source && photo.name === autoName(source, photo.seq);
+        const seq = nextSeqFor(target.id);
         photo.folderId = target.id;
-        photo.seq = nextSeqFor(target.id);
+        photo.seq = seq;
+        if (wasAutoNamed) photo.name = autoName(target, seq);
         await idbPutPhoto(photo);
       }
     }
@@ -1187,7 +1417,7 @@ function runFolderAction(action) {
   if (action === "sub") { openFolderCreateDialog(id); return; }
   if (action === "rename") { renameFolder(id); return; }
   if (action === "move") { state.folderSelection = new Set([id]); state.folderSelectMode = false; openMoveFolderDialog([id]); return; }
-  if (action === "delete" && confirm(`¿Eliminar la carpeta "${folder.name}"?${deletionWarning([id])}`)) removeFolder(id);
+  if (action === "delete") askConfirm("Eliminar carpeta", `¿Eliminar la carpeta "${folder.name}"?${deletionWarning([id])}`, "Eliminar", true).then((ok) => { if (ok) removeFolder(id); });
 }
 async function removeFolder(id) {
   const folder = folderById(id);
@@ -1235,7 +1465,7 @@ $("#confirmFolderNote").onclick = async () => {
 async function renameFolder(id) {
   const folder = folderById(id);
   if (!folder) return;
-  const input = prompt("Nuevo nombre para la carpeta:", folder.name);
+  const input = await askText("Renombrar carpeta", { value: folder.name, okLabel: "Guardar" });
   if (!input || !input.trim() || input.trim() === folder.name) return;
   const name = input.trim();
   if (childFolders(folder.parentId).some((item) => item.id !== id && item.name.toLowerCase() === name.toLowerCase())) {
@@ -1310,19 +1540,16 @@ $("#editForm").onsubmit = async (event) => {
     showError("No se pudieron guardar los cambios.");
   }
 };
-$("#deleteButton").onclick = async () => {
-  if (!state.activePhoto || !confirm("¿Eliminar este registro?")) return;
-  try {
-    const id = state.activePhoto.id;
-    await idbDeletePhoto(id);
-    releaseUrl(id);
-    state.photos = state.photos.filter((item) => item.id !== id);
-    state.activePhoto = null;
-    requestBack();
-  } catch (error) {
-    console.error(error);
-    showError("No se pudo eliminar la foto.");
-  }
+// Con "Deshacer" no hace falta preguntar antes. Si hay otra foto en la carpeta, el
+// visor pasa a la siguiente (como la galería de Android); si era la última, vuelve.
+$("#deleteButton").onclick = () => {
+  const photo = state.activePhoto;
+  if (!photo) return;
+  const moved = stepDetail(1) || stepDetail(-1);
+  deletePhotosWithUndo([photo.id]);
+  if (moved) { openDetail(state.activePhoto.id, { reopen: true }); return; }
+  state.activePhoto = null;
+  requestBack();
 };
 
 $("#cameraShutter").onclick = capturePhoto;
@@ -1330,6 +1557,8 @@ $("#cameraCancel").onclick = requestBack;
 $("#cameraDone").onclick = requestBack;
 $("#cameraFlip").onclick = flipCamera;
 $("#cameraLens").onclick = openLensPicker;
+$("#cameraTorch").onclick = toggleTorch;
+$("#cameraStrip").onclick = (event) => { const thumb = event.target.closest("[data-burst-id]"); if (thumb) discardBurstPhoto(thumb.dataset.burstId); };
 $("#importButton").onclick = () => $("#libraryInput").click();
 // Fallback: si getUserMedia no está disponible se abre la cámara nativa, y ahí la
 // carpeta destino es la que se eligió al pedir la cámara, no la que esté abierta.
@@ -1370,6 +1599,7 @@ async function buildExportZip(photos) {
   const zip = new JSZip();
   const usedNames = new Map();
   const rows = [["Nombre", "Carpeta", "Nota de la foto", "Nota de la carpeta", "Fecha"]];
+  const entries = [];
   for (const photo of photos) {
     const pathNames = folderPath(photo.folderId);
     const folderNote = folderById(photo.folderId)?.note || "";
@@ -1383,7 +1613,11 @@ async function buildExportZip(photos) {
     used.add(fileName); usedNames.set(dir, used);
     zip.file(`${dir}/${fileName}`, photo.blob);
     rows.push([photo.name, pathNames.join(" / "), photo.note || "", folderNote, formatDate(photo.createdAt)]);
+    entries.push({ archivo: `${dir}/${fileName}`, nombre: photo.name, carpeta: pathNames, notaFoto: photo.note || "", notaCarpeta: folderNote, fecha: photo.createdAt, marcas: (photo.marks || []).length });
   }
+  // Lo mismo que registro.csv pero legible por programas (pensado para la app de
+  // informes): rutas dentro del zip, notas y fecha ISO, sin depender de ; ni comillas.
+  zip.file("registro.json", JSON.stringify({ app: "releva-foto", exportado: new Date().toISOString(), fotos: entries }, null, 1));
   const csv = rows.map((row) => row.map(csvEscape).join(";")).join("\r\n");
   zip.file("registro.csv", "﻿" + csv);
   // La nota de carpeta también va como archivo suelto dentro de su propia carpeta:
@@ -1400,14 +1634,15 @@ async function buildExportZip(photos) {
 async function shareOrDownload(blob, fileName) {
   const file = new File([blob], fileName, { type: "application/zip" });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: fileName }); return; }
-    catch (error) { if (error && error.name === "AbortError") return; }
+    try { await navigator.share({ files: [file], title: fileName }); return true; }
+    catch (error) { if (error && error.name === "AbortError") return false; }
   }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url; link.download = fileName;
   document.body.appendChild(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return true;
 }
 function renderExportFolderList() {
   $("#exportFolderList").innerHTML = orderedFolders()
@@ -1433,7 +1668,7 @@ $("#exportFolderList").addEventListener("change", (event) => {
 });
 function photosUnder(folderIds) {
   const all = new Set(folderIds.flatMap((id) => [id, ...descendantIds(id)]));
-  return state.photos.filter((photo) => all.has(photo.folderId));
+  return state.photos.filter((photo) => all.has(photo.folderId)).sort(bySequence);
 }
 async function runExport(photos, scopeName) {
   const button = $("#exportButton");
@@ -1473,12 +1708,106 @@ $("#confirmExport").onclick = async () => {
   const checkboxes = [...$("#exportFolderList").querySelectorAll("input[type=checkbox]")];
   const selectedIds = checkboxes.filter((box) => box.checked).map((box) => box.value);
   if (!selectedIds.length) { showError("Seleccioná al menos una carpeta."); return; }
-  const photos = state.photos.filter((photo) => selectedIds.includes(photo.folderId));
+  const photos = state.photos.filter((photo) => selectedIds.includes(photo.folderId)).sort(bySequence);
   if (!photos.length) { showError("No hay fotos para exportar en esa selección."); return; }
   $("#exportDialog").close();
   const scopeName = selectedIds.length === state.folders.length ? "todo" : selectedIds.length === 1 ? sanitizeFileName(folderById(selectedIds[0])?.name) : "seleccion";
   await runExport(photos, scopeName);
 };
+
+// --- Copia de seguridad restaurable ---
+// La exportación común sirve para entregar el trabajo, pero no se puede volver a
+// cargar: si se rompe o se cambia el teléfono, o se borran los datos de Chrome, se
+// pierden notas, marcas editables y estructura. La copia guarda todo tal cual está en
+// IndexedDB (respaldo.json + las fotos) y se restaura sumando, sin pisar nada.
+const BACKUP_VERSION = 1;
+const DAY_MS = 24 * 60 * 60 * 1000;
+function renderBackupStatus() {
+  const node = $("#backupStatus");
+  if (!node) return;
+  const days = state.lastBackup ? Math.floor((Date.now() - new Date(state.lastBackup)) / DAY_MS) : null;
+  node.textContent = days === null ? "Sin copia de seguridad" : days === 0 ? "Copia de seguridad: hoy" : `Copia de seguridad: hace ${days} ${days === 1 ? "día" : "días"}`;
+  node.classList.toggle("warn", state.photos.length > 0 && (days === null || days >= 7));
+}
+async function createBackup() {
+  if (!state.photos.length && !state.folders.length) { showError("Todavía no hay nada para respaldar."); return; }
+  $("#backupDialog").close();
+  toast(`Preparando copia de ${state.photos.length} ${state.photos.length === 1 ? "foto" : "fotos"}...`, true);
+  try {
+    await loadJSZip();
+    const zip = new JSZip();
+    const photos = state.photos.map((photo) => {
+      const file = `fotos/${photo.id}.${extensionFor(photo.blob)}`;
+      zip.file(file, photo.blob);
+      const entry = { id: photo.id, name: photo.name, folderId: photo.folderId, note: photo.note || "", createdAt: photo.createdAt, seq: photo.seq, file, type: photo.blob.type || "image/jpeg" };
+      if (photo.marks) entry.marks = photo.marks;
+      if (photo.originalBlob) {
+        entry.original = `originales/${photo.id}.${extensionFor(photo.originalBlob)}`;
+        entry.originalType = photo.originalBlob.type || "image/jpeg";
+        zip.file(entry.original, photo.originalBlob);
+      }
+      return entry;
+    });
+    zip.file("respaldo.json", JSON.stringify({ app: "releva-foto", version: BACKUP_VERSION, createdAt: new Date().toISOString(), folders: state.folders, photos }, null, 1));
+    const blob = await zip.generateAsync({ type: "blob", compression: "STORE" });
+    const stamp = new Date().toISOString().slice(0, 10);
+    const done = await shareOrDownload(blob, `releva-foto_respaldo_${stamp}.zip`);
+    if (!done) { toast("Copia cancelada"); return; }
+    state.lastBackup = new Date().toISOString();
+    await idbSetMeta("lastBackup", state.lastBackup);
+    renderBackupStatus();
+    toast("Copia de seguridad lista. Guardala fuera del teléfono (Drive, PC).");
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo generar la copia de seguridad.");
+  }
+}
+async function restoreBackup(file) {
+  try {
+    await loadJSZip();
+    const zip = await JSZip.loadAsync(file);
+    const manifest = zip.file("respaldo.json");
+    if (!manifest) { showError("Ese archivo no es una copia de seguridad de Releva Foto. Las exportaciones comunes no se pueden restaurar."); return; }
+    const data = JSON.parse(await manifest.async("string"));
+    if (data.app !== "releva-foto" || !Array.isArray(data.folders) || !Array.isArray(data.photos)) { showError("La copia de seguridad está dañada o es de otra app."); return; }
+    const knownFolders = new Set(state.folders.map((folder) => folder.id));
+    const knownPhotos = new Set(state.photos.map((photo) => photo.id));
+    const newFolders = data.folders.filter((folder) => folder && folder.id && !knownFolders.has(folder.id));
+    const newPhotos = data.photos.filter((photo) => photo && photo.id && !knownPhotos.has(photo.id));
+    if (!newFolders.length && !newPhotos.length) { toast("Todo lo de esa copia ya está en el teléfono"); return; }
+    const message = `Se van a agregar ${newFolders.length} ${newFolders.length === 1 ? "carpeta" : "carpetas"} y ${newPhotos.length} ${newPhotos.length === 1 ? "foto" : "fotos"}. Lo que ya tenés en el teléfono no se modifica.`;
+    if (!(await askConfirm("Restaurar copia", message, "Restaurar"))) return;
+    newFolders.forEach((folder) => state.folders.push({ ...folder }));
+    const allIds = new Set(state.folders.map((folder) => folder.id));
+    state.folders.forEach((folder) => { if (folder.parentId && !allIds.has(folder.parentId)) folder.parentId = null; });
+    await saveFolders();
+    let saved = 0;
+    for (const entry of newPhotos) {
+      toast(`Restaurando ${saved + 1} de ${newPhotos.length}...`, true);
+      const source = zip.file(entry.file);
+      if (!source) continue;
+      const photo = { id: entry.id, name: entry.name, folderId: allIds.has(entry.folderId) ? entry.folderId : null, note: entry.note || "", createdAt: entry.createdAt, seq: entry.seq };
+      photo.blob = new Blob([await source.async("arraybuffer")], { type: entry.type || "image/jpeg" });
+      const original = entry.original && zip.file(entry.original);
+      if (original) photo.originalBlob = new Blob([await original.async("arraybuffer")], { type: entry.originalType || "image/jpeg" });
+      if (entry.marks) photo.marks = entry.marks;
+      await idbPutPhoto(photo);
+      state.photos.push(photo);
+      saved++;
+    }
+    await rescueOrphanPhotos();
+    goHome();
+    backfillThumbs();
+    toast(`Copia restaurada: ${saved} ${saved === 1 ? "foto" : "fotos"}`);
+  } catch (error) {
+    console.error(error);
+    showError("No se pudo restaurar la copia. Si el teléfono está con poco espacio, liberá lugar y probá de nuevo.");
+  }
+}
+$("#backupButton").onclick = () => { renderBackupStatus(); $("#backupDialogStatus").textContent = $("#backupStatus").textContent; $("#backupDialog").showModal(); };
+$("#backupCreate").onclick = createBackup;
+$("#backupRestore").onclick = () => { $("#backupDialog").close(); $("#backupInput").click(); };
+$("#backupInput").onchange = (event) => { const file = event.target.files[0]; event.target.value = ""; if (file) restoreBackup(file); };
 
 // --- Atrás del sistema (Android): sin usar la History API, cualquier pantalla
 // superpuesta (foto, cámara, editor de marcado, un diálogo, una subcarpeta) no deja
@@ -1494,7 +1823,18 @@ $("#confirmExport").onclick = async () => {
 let backDepth = 0;
 let suppressNextPop = false;
 function pushBackLayer() { backDepth++; history.pushState({ backDepth }, ""); }
-function requestBack() { if (backDepth > 0) history.back(); }
+// Sin entradas propias en el historial (backDepth 0) history.back() no tiene nada que
+// consumir y la flecha de volver quedaba muerta: se cierra la capa directamente.
+function requestBack() { if (backDepth > 0) history.back(); else closeTopLayer(); }
+// Hay caminos que muestran una carpeta sin haber empujado su entrada de historial
+// (crear una carpeta desde el inicio, volver de la cámara o del visor abiertos desde
+// el inicio o la búsqueda). Ahí el atrás del sistema cerraba la app entera y la
+// flecha no respondía. Dentro de una carpeta siempre tiene que haber algo para
+// consumir; si hay un history.back() en vuelo (suppressNextPop), se espera a que
+// llegue su popstate, que vuelve a llamar acá.
+function ensureFolderLayer() {
+  if (backDepth === 0 && !suppressNextPop && $("#folderView").classList.contains("active")) pushBackLayer();
+}
 let closingDialogFromHistory = false;
 function closeTopLayer() {
   const openDialog = [...document.querySelectorAll("dialog[open]")].pop();
@@ -1508,10 +1848,16 @@ function closeTopLayer() {
   if ($("#detailView").classList.contains("active")) { backToFolderOrHome(); return; }
   if (state.activeFolderId) goUpFromFolder();
 }
+document.addEventListener("keydown", (event) => {
+  if (!$("#detailView").classList.contains("active") || document.querySelector("dialog[open]")) return;
+  if (event.key === "ArrowRight") stepDetail(1);
+  if (event.key === "ArrowLeft") stepDetail(-1);
+});
 window.addEventListener("popstate", (event) => {
   const newDepth = (event.state && event.state.backDepth) || 0;
-  if (suppressNextPop) { suppressNextPop = false; backDepth = newDepth; return; }
+  if (suppressNextPop) { suppressNextPop = false; backDepth = newDepth; ensureFolderLayer(); return; }
   if (newDepth < backDepth) { backDepth = newDepth; closeTopLayer(); } else { backDepth = newDepth; }
+  ensureFolderLayer();
 });
 // Genérico para los ~10 <dialog> de la app: no hace falta tocar cada showModal()/
 // close() individual, sólo mirar cuándo cambia su atributo "open". Cuando el diálogo
@@ -1526,8 +1872,53 @@ document.querySelectorAll("dialog").forEach((dialog) => {
   }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
 });
 
+// --- Protección del almacenamiento ---
+// Por defecto el almacenamiento del navegador es "best-effort": si el teléfono se
+// queda sin espacio, Chrome puede borrar los datos de la app sin avisar, y acá las
+// fotos no existen en ningún otro lado. persist() le pide que no los toque (Chrome lo
+// concede solo, sin cartel, a las PWA instaladas o muy usadas).
+async function protectStorage() {
+  if (!navigator.storage || !navigator.storage.persist) return;
+  try { if (!(await navigator.storage.persisted())) await navigator.storage.persist(); }
+  catch (error) { console.warn("No se pudo pedir almacenamiento persistente:", error); }
+}
+function formatBytes(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 / 1024).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0).replace(".", ",")} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1).replace(".", ",")} GB`;
+}
+async function renderStorageInfo() {
+  const node = $("#storageInfo");
+  if (!node || !navigator.storage || !navigator.storage.estimate) return;
+  try {
+    const { usage = 0 } = await navigator.storage.estimate();
+    const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : true;
+    node.textContent = `${formatBytes(usage)} en este teléfono${persisted ? "" : " · sin protección contra borrado"}`;
+    node.classList.toggle("warn", !persisted);
+  } catch (error) { console.warn(error); }
+}
+
 (async function init() {
   await loadAll();
   renderHome();
+  await protectStorage();
+  renderStorageInfo();
+  backfillThumbs();
 })();
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+// Aviso de versión nueva: el service worker sirve todo desde la caché, así que una
+// actualización solo se ve al recargar. Cuando se instala una versión nueva (y no es
+// la primera instalación) se ofrece recargar, y al volver a la app se busca si hay.
+if ("serviceWorker" in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register("sw.js").then((registration) => {
+    registration.addEventListener("updatefound", () => {
+      const worker = registration.installing;
+      if (!worker || !hadController) return;
+      worker.addEventListener("statechange", () => {
+        if (worker.state !== "activated") return;
+        toast("Hay una versión nueva de la app", true, { label: "Actualizar", run: async () => { await flushPendingDeletes(); location.reload(); } });
+      });
+    });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") registration.update().catch(() => {}); });
+  }).catch(() => {});
+}

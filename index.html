@@ -27,7 +27,13 @@
           <div>
             <p>Registro actual</p>
             <strong id="photoCount">0 fotos</strong>
+            <small id="storageInfo" class="storage-info"></small>
+            <small id="backupStatus" class="storage-info"></small>
           </div>
+          <button type="button" id="backupButton" class="secondary-button backup-button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/></svg>
+            Respaldo
+          </button>
         </div>
 
         <label class="search-field">
@@ -128,11 +134,11 @@
           </button>
         </div>
         <div class="color-picker" aria-label="Color de marcado">
-          <button data-color="#ec3013" class="color active" style="--color:#ec3013"></button>
-          <button data-color="#facc15" class="color" style="--color:#facc15"></button>
-          <button data-color="#22c55e" class="color" style="--color:#22c55e"></button>
-          <button data-color="#2563eb" class="color" style="--color:#2563eb"></button>
-          <button data-color="#ffffff" class="color" style="--color:#ffffff"></button>
+          <button type="button" aria-label="Rojo" data-color="#ec3013" class="color active" style="--color:#ec3013"></button>
+          <button type="button" aria-label="Amarillo" data-color="#facc15" class="color" style="--color:#facc15"></button>
+          <button type="button" aria-label="Verde" data-color="#22c55e" class="color" style="--color:#22c55e"></button>
+          <button type="button" aria-label="Azul" data-color="#2563eb" class="color" style="--color:#2563eb"></button>
+          <button type="button" aria-label="Blanco" data-color="#ffffff" class="color" style="--color:#ffffff"></button>
         </div>
       </section>
 
@@ -192,6 +198,9 @@
           <small>GUARDANDO EN</small>
           <strong id="cameraFolderName">General</strong>
         </div>
+        <button id="cameraTorch" class="camera-side" aria-label="Linterna" aria-pressed="false" hidden>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6V2H6v4l2 4v12h8V10Z"/><line x1="12" y1="14" x2="12" y2="16"/><line x1="6" y1="6" x2="18" y2="6"/></svg>
+        </button>
         <span id="cameraCounter" class="camera-counter">0</span>
       </div>
       <div class="camera-viewport">
@@ -212,6 +221,46 @@
         <button id="cameraDone" class="camera-done">Listo</button>
       </div>
     </div>
+
+    <input id="backupInput" type="file" accept=".zip,application/zip" hidden />
+
+    <dialog id="backupDialog">
+      <form method="dialog">
+        <h3>Copia de seguridad</h3>
+        <p class="dialog-hint">Guarda todo (carpetas, fotos, notas y marcas editables) en un .zip que después podés restaurar en este u otro teléfono. Guardalo fuera del teléfono: Drive o la PC.</p>
+        <p id="backupDialogStatus" class="dialog-status"></p>
+        <div class="dialog-stack">
+          <button type="button" id="backupCreate" class="primary-button">Guardar copia ahora</button>
+          <button type="button" id="backupRestore" class="secondary-button">Restaurar desde una copia</button>
+        </div>
+        <div class="dialog-actions"><button value="cancel">Cerrar</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="confirmDialog">
+      <form method="dialog">
+        <h3 id="confirmTitle"></h3>
+        <p id="confirmMessage" class="dialog-hint"></p>
+        <div class="dialog-actions"><button value="cancel">Cancelar</button><button id="confirmOk" type="button">Aceptar</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="alertDialog">
+      <form method="dialog">
+        <h3>Atención</h3>
+        <p id="alertMessage" class="dialog-hint"></p>
+        <div class="dialog-actions"><button value="ok">Entendido</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="textDialog">
+      <form method="dialog">
+        <h3 id="textDialogTitle"></h3>
+        <p id="textDialogHint" class="dialog-hint" hidden></p>
+        <input id="textDialogInput" autocomplete="off" />
+        <div class="dialog-actions"><button value="cancel">Cancelar</button><button id="textDialogOk" type="button">Aceptar</button></div>
+      </form>
+    </dialog>
 
     <dialog id="exportDialog">
       <form method="dialog">
