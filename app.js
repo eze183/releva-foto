@@ -1893,7 +1893,7 @@ async function renderStorageInfo() {
   try {
     const { usage = 0 } = await navigator.storage.estimate();
     const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : true;
-    node.textContent = `${formatBytes(usage)} en este teléfono${persisted ? "" : " · el navegador podría borrarlas si falta espacio"}`;
+    node.textContent = `${formatBytes(usage)} en este teléfono${persisted ? "" : " · sin protección contra borrado"}`;
     node.classList.toggle("warn", !persisted);
   } catch (error) { console.warn(error); }
 }
