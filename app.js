@@ -256,6 +256,7 @@ function showFolderView() {
   $("#photoGrid").innerHTML = photos.map((photo) => photoCardHTML(photo)).join("");
   $("#emptyState").hidden = photos.length > 0 || subfolders.length > 0;
   showView("folderView");
+  ensureFolderLayer();
 }
 // "Registros" en la barra inferior puede tocarse desde varios niveles de profundidad
 // a la vez (carpetas anidadas, marcando una foto) — hay que volver directo al inicio,
@@ -1494,7 +1495,18 @@ $("#confirmExport").onclick = async () => {
 let backDepth = 0;
 let suppressNextPop = false;
 function pushBackLayer() { backDepth++; history.pushState({ backDepth }, ""); }
-function requestBack() { if (backDepth > 0) history.back(); }
+// Sin entradas propias en el historial (backDepth 0) history.back() no tiene nada que
+// consumir y la flecha de volver quedaba muerta: se cierra la capa directamente.
+function requestBack() { if (backDepth > 0) history.back(); else closeTopLayer(); }
+// Hay caminos que muestran una carpeta sin haber empujado su entrada de historial
+// (crear una carpeta desde el inicio, volver de la cámara o del visor abiertos desde
+// el inicio o la búsqueda). Ahí el atrás del sistema cerraba la app entera y la
+// flecha no respondía. Dentro de una carpeta siempre tiene que haber algo para
+// consumir; si hay un history.back() en vuelo (suppressNextPop), se espera a que
+// llegue su popstate, que vuelve a llamar acá.
+function ensureFolderLayer() {
+  if (backDepth === 0 && !suppressNextPop && $("#folderView").classList.contains("active")) pushBackLayer();
+}
 let closingDialogFromHistory = false;
 function closeTopLayer() {
   const openDialog = [...document.querySelectorAll("dialog[open]")].pop();
@@ -1510,8 +1522,9 @@ function closeTopLayer() {
 }
 window.addEventListener("popstate", (event) => {
   const newDepth = (event.state && event.state.backDepth) || 0;
-  if (suppressNextPop) { suppressNextPop = false; backDepth = newDepth; return; }
+  if (suppressNextPop) { suppressNextPop = false; backDepth = newDepth; ensureFolderLayer(); return; }
   if (newDepth < backDepth) { backDepth = newDepth; closeTopLayer(); } else { backDepth = newDepth; }
+  ensureFolderLayer();
 });
 // Genérico para los ~10 <dialog> de la app: no hace falta tocar cada showModal()/
 // close() individual, sólo mirar cuándo cambia su atributo "open". Cuando el diálogo
