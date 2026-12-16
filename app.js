@@ -185,12 +185,57 @@ async function backfillSequences() {
 }
 
 const objectUrls = new Map();
+const thumbUrls = new Map();
 function urlFor(photo) {
   if (!objectUrls.has(photo.id)) objectUrls.set(photo.id, URL.createObjectURL(photo.blob));
   return objectUrls.get(photo.id);
 }
+// Las grillas usan una miniatura chica guardada aparte: decodificar decenas de fotos
+// de 2560 px solo para mostrarlas a 180 px hacía lento el scroll y, en teléfonos de
+// gama media, Chrome podía recargar la página por memoria. Si una foto todavía no
+// tiene miniatura (vieja o restaurada) se usa la completa hasta que se genere.
+function thumbFor(photo) {
+  if (!photo.thumb) return urlFor(photo);
+  if (!thumbUrls.has(photo.id)) thumbUrls.set(photo.id, URL.createObjectURL(photo.thumb));
+  return thumbUrls.get(photo.id);
+}
 function releaseUrl(id) {
   if (objectUrls.has(id)) { URL.revokeObjectURL(objectUrls.get(id)); objectUrls.delete(id); }
+  if (thumbUrls.has(id)) { URL.revokeObjectURL(thumbUrls.get(id)); thumbUrls.delete(id); }
+}
+const THUMB_SHORT_SIDE = 420;
+async function thumbFromSource(source, width, height) {
+  const ratio = Math.min(1, THUMB_SHORT_SIDE / Math.min(width, height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(width * ratio));
+  canvas.height = Math.max(1, Math.round(height * ratio));
+  canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.8));
+}
+async function makeThumb(blob) {
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const thumb = await thumbFromSource(bitmap, bitmap.width, bitmap.height);
+    bitmap.close();
+    return thumb;
+  } catch (error) {
+    console.warn("No se pudo generar la miniatura:", error);
+    return null;
+  }
+}
+// Fotos anteriores a las miniaturas (o restauradas de una copia): se generan de a una
+// en segundo plano, sin bloquear la app, y la lista se refresca al final.
+async function backfillThumbs() {
+  const missing = state.photos.filter((photo) => !photo.thumb);
+  if (!missing.length) return;
+  for (const photo of missing) {
+    if (!state.photos.includes(photo)) continue;
+    const thumb = await makeThumb(photo.blob);
+    if (!thumb) continue;
+    photo.thumb = thumb;
+    try { await idbPutPhoto(photo); } catch (error) { console.warn(error); return; }
+  }
+  if (!document.querySelector("dialog[open]") && !state.folderSelectMode && !state.photoSelectMode) refreshCurrentList();
 }
 
 async function loadAll() {
@@ -263,7 +308,7 @@ function photoCardHTML(photo, subtitle) {
   const selected = state.photoSelection.has(photo.id) ? " selected" : "";
   const flag = photo.note ? `<span class="photo-note-flag" aria-label="Con nota">${NOTE_ICON}</span>` : "";
   const caption = photo.note ? `<small class="card-note">${esc(photo.note)}</small>` : subtitle ? `<small>${esc(subtitle)}</small>` : "";
-  return `<button class="photo-card${selected}" data-id="${esc(photo.id)}"><img src="${urlFor(photo)}" alt="${esc(photo.name)}" loading="lazy">${flag}<div><strong>${esc(photo.name)}</strong>${caption}</div></button>`;
+  return `<button class="photo-card${selected}" data-id="${esc(photo.id)}"><img src="${thumbFor(photo)}" alt="${esc(photo.name)}" loading="lazy">${flag}<div><strong>${esc(photo.name)}</strong>${caption}</div></button>`;
 }
 
 function renderHome() {
@@ -482,11 +527,13 @@ function finishCamera() {
   if (folderId) { state.activeFolderId = folderId; showFolderView(); }
   state.burst = [];
 }
-async function savePhotoBlob(blob, folderId) {
+async function savePhotoBlob(blob, folderId, thumb) {
   const folder = folderById(folderId);
   if (!folder) throw new Error("La carpeta destino ya no existe.");
+  if (!thumb) thumb = await makeThumb(blob);
   const seq = nextSeqFor(folder.id);
   const photo = { id: newId(), blob, name: autoName(folder, seq), folderId: folder.id, note: "", createdAt: new Date().toISOString(), seq };
+  if (thumb) photo.thumb = thumb;
   await idbPutPhoto(photo);
   state.photos.push(photo);
   return photo;
@@ -495,7 +542,7 @@ function renderBurst() {
   const strip = $("#cameraStrip");
   $("#cameraCounter").textContent = String(state.burst.length + state.pendingShots);
   strip.hidden = state.burst.length === 0;
-  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${urlFor(photo)}" alt=""></button>`).join("");
+  strip.innerHTML = state.burst.slice(-6).reverse().map((photo) => `<button type="button" class="burst-thumb" data-burst-id="${esc(photo.id)}" aria-label="Revisar ${esc(photo.name)}"><img src="${thumbFor(photo)}" alt=""></button>`).join("");
 }
 // Una toma movida o repetida se descarta ahí mismo, sin salir de la cámara a buscarla.
 async function discardBurstPhoto(id) {
@@ -548,7 +595,8 @@ function capturePhoto() {
     try {
       const blob = await new Promise((resolve) => shot.toBlob(resolve, "image/jpeg", 0.92));
       if (!blob) throw new Error("sin blob");
-      const photo = await savePhotoBlob(blob, folderId);
+      const thumb = await thumbFromSource(shot, shot.width, shot.height);
+      const photo = await savePhotoBlob(blob, folderId, thumb);
       burst.push(photo);
     } catch (error) {
       console.error(error);
@@ -614,12 +662,27 @@ function openDetail(id, { reopen = false } = {}) {
   $("#detailName").textContent = photo.name;
   $("#detailFolder").textContent = folderPath(photo.folderId).join(" / ");
   renderDetailNote(photo);
-  $("#detailDate").textContent = formatDate(photo.createdAt);
+  const siblings = detailSiblings();
+  const position = siblings.findIndex((item) => item.id === photo.id);
+  $("#detailDate").textContent = `${siblings.length > 1 ? `${position + 1} de ${siblings.length} · ` : ""}${formatDate(photo.createdAt)}`;
   resetPhotoZoom();
   // "reopen" es volver desde el editor de marcado a la MISMA foto (la capa de detalle
   // ya estaba empujada al historial de antes) — no es una navegación nueva.
   if (!reopen) pushBackLayer();
   showView("detailView");
+}
+
+// Deslizar entre fotos en el visor: revisar un relevamiento de 40 fotos ya no es abrir
+// y cerrar cada una. El orden es el mismo de la grilla (más nueva primero). Cambiar de
+// foto no es una navegación nueva: el atrás sigue volviendo a la carpeta.
+function detailSiblings() { return state.activePhoto ? photosIn(state.activePhoto.folderId).slice().reverse() : []; }
+function stepDetail(delta) {
+  const siblings = detailSiblings();
+  const index = siblings.findIndex((item) => item.id === state.activePhoto?.id);
+  const next = siblings[index + delta];
+  if (!next) return false;
+  openDetail(next.id, { reopen: true });
+  return true;
 }
 
 // --- Zoom con pellizco sobre la foto en detalle: el navegador desactiva el
@@ -658,6 +721,7 @@ function clampPhotoZoom(wrapRect) {
   let pinchDist = 0, pinchStartScale = 1, pinchAnchor = null;
   let panStart = null, panOrigin = null;
   let lastTapTime = 0;
+  let swipe = null;
   wrap.addEventListener("touchstart", (e) => {
     const rect = wrap.getBoundingClientRect();
     computePhotoContentBox();
@@ -667,6 +731,7 @@ function clampPhotoZoom(wrapRect) {
       pinchStartScale = photoZoom.scale;
       pinchAnchor = { x: (e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left, y: (e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top };
       panStart = null;
+      swipe = null;
     } else if (e.touches.length === 1) {
       const now = Date.now();
       if (now - lastTapTime < 300) {
@@ -685,6 +750,7 @@ function clampPhotoZoom(wrapRect) {
       }
       lastTapTime = now;
       if (photoZoom.scale > 1) { panStart = { x: e.touches[0].clientX, y: e.touches[0].clientY }; panOrigin = { x: photoZoom.x, y: photoZoom.y }; }
+      else swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: now, dx: 0, dy: 0 };
     }
   }, { passive: false });
   wrap.addEventListener("touchmove", (e) => {
@@ -699,6 +765,10 @@ function clampPhotoZoom(wrapRect) {
       photoZoom.y = pinchAnchor.y - localY * newScale;
       clampPhotoZoom(rect);
       applyPhotoZoom();
+    } else if (e.touches.length === 1 && swipe) {
+      swipe.dx = e.touches[0].clientX - swipe.x;
+      swipe.dy = e.touches[0].clientY - swipe.y;
+      if (Math.abs(swipe.dx) > Math.abs(swipe.dy)) { e.preventDefault(); $("#detailImage").style.transform = `translateX(${swipe.dx}px)`; }
     } else if (e.touches.length === 1 && panStart) {
       e.preventDefault();
       photoZoom.x = panOrigin.x + (e.touches[0].clientX - panStart.x);
@@ -708,10 +778,18 @@ function clampPhotoZoom(wrapRect) {
     }
   }, { passive: false });
   wrap.addEventListener("touchend", (e) => {
+    if (swipe && e.touches.length === 0) {
+      const { dx, dy, t } = swipe;
+      swipe = null;
+      const isSwipe = Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5 && Date.now() - t < 800;
+      // Deslizar a la izquierda muestra la siguiente, como en la galería de Android.
+      if (!(isSwipe && stepDetail(dx < 0 ? 1 : -1))) applyPhotoZoom();
+      return;
+    }
     if (e.touches.length < 2) pinchDist = 0;
     if (e.touches.length === 0) { panStart = null; if (photoZoom.scale <= 1) resetPhotoZoom(); }
   });
-  wrap.addEventListener("touchcancel", () => { pinchDist = 0; panStart = null; });
+  wrap.addEventListener("touchcancel", () => { pinchDist = 0; panStart = null; swipe = null; applyPhotoZoom(); });
 })();
 
 // --- Editor de marcado ---
@@ -980,6 +1058,7 @@ $("#saveMarksButton").onclick = () => {
       if (!blob) throw new Error("sin blob");
       if (!photo.originalBlob) photo.originalBlob = photo.blob;
       photo.blob = blob;
+      photo.thumb = (await thumbFromSource(canvas, canvas.width, canvas.height)) || photo.thumb;
       photo.marks = cloneAnnotations(state.annotations);
       await idbPutPhoto(photo);
       releaseUrl(photo.id);
@@ -1661,6 +1740,7 @@ async function restoreBackup(file) {
     }
     await rescueOrphanPhotos();
     goHome();
+    backfillThumbs();
     toast(`Copia restaurada: ${saved} ${saved === 1 ? "foto" : "fotos"}`);
   } catch (error) {
     console.error(error);
@@ -1711,6 +1791,11 @@ function closeTopLayer() {
   if ($("#detailView").classList.contains("active")) { backToFolderOrHome(); return; }
   if (state.activeFolderId) goUpFromFolder();
 }
+document.addEventListener("keydown", (event) => {
+  if (!$("#detailView").classList.contains("active") || document.querySelector("dialog[open]")) return;
+  if (event.key === "ArrowRight") stepDetail(1);
+  if (event.key === "ArrowLeft") stepDetail(-1);
+});
 window.addEventListener("popstate", (event) => {
   const newDepth = (event.state && event.state.backDepth) || 0;
   if (suppressNextPop) { suppressNextPop = false; backDepth = newDepth; ensureFolderLayer(); return; }
@@ -1761,5 +1846,6 @@ async function renderStorageInfo() {
   renderHome();
   await protectStorage();
   renderStorageInfo();
+  backfillThumbs();
 })();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
